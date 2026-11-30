@@ -712,6 +712,11 @@ func TestQueuedDeployProposesAgainstTheManifestAtTheFrontOfTheQueue(t *testing.T
 		t.Fatalf("second deploy = %q (%s), want rolled-back", e.State, e.Detail)
 	}
 
+	if e.OldDigest != digestB || e.NewDigest != digestC {
+		t.Errorf("queued journal digests = %s -> %s, want %s -> %s",
+			e.OldDigest, e.NewDigest, digestB, digestC)
+	}
+
 	opened, _, _ := h.pr.snapshot()
 	if len(opened) != 3 {
 		t.Fatalf("opened %d PRs, want deploy, queued deploy, revert", len(opened))
