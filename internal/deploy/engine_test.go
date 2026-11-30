@@ -670,6 +670,26 @@ func TestProbeFailureRollsBackAndRevertsMain(t *testing.T) {
 	}
 }
 
+func TestRevertKeepsAnInterveningManifestEdit(t *testing.T) {
+	h := newHarness(t, digestA)
+	current := []byte(manifestYAML(digestB) + "# edited while the health check was running\n")
+	h.repo.merge("web", current)
+	req := runRequest{
+		service:     "web",
+		oldDigest:   digestA,
+		newDigest:   digestB,
+		originalRaw: []byte(manifestYAML(digestA)),
+		newContent:  []byte(manifestYAML(digestB)),
+	}
+	if err := h.engine.revertOnce(t.Context(), &req); err == nil {
+		t.Fatal("revert ignored the intervening manifest edit")
+	}
+	opened, _, _ := h.pr.snapshot()
+	if len(opened) != 0 {
+		t.Fatalf("opened %d PRs, want none", len(opened))
+	}
+}
+
 // A deploy that waited in the queue must be computed against the manifest as
 // it is when its turn comes, not as it was at click time: the frozen content
 // would silently revert whatever landed in between, and a rollback would
