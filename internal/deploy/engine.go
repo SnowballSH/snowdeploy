@@ -404,6 +404,13 @@ func (e *Engine) run(req runRequest) {
 				"re-run to propose it against the current file")
 		return
 	}
+	if req.oldDigest != current.Image.Digest {
+		if err := e.opts.Journal.SetDigests(req.id, current.Image.Digest, req.newDigest); err != nil {
+			e.mergeMu.Unlock()
+			e.fail(req, fmt.Sprintf("could not record the current rollback digest: %v", err))
+			return
+		}
+	}
 	req.newContent = fresh
 	req.originalRaw = raw
 	req.oldDigest = current.Image.Digest
@@ -460,12 +467,18 @@ func (e *Engine) run(req runRequest) {
 // is moving too fast for a deploy to land at all, which a human should see.
 const mergeAttempts = 3
 
+// Bound the time a proposal can hold the shared queue waiting for CI.
+const mergeTimeout = 30 * time.Minute
+
 // mergeThroughChecks waits for the proposal's checks and merges it, updating
 // the branch and re-running the checks when the base has moved underneath it.
 // The caller holds mergeMu, so only external pushes can move the base here.
 func (e *Engine) mergeThroughChecks(
 	ctx context.Context, req runRequest, prNumber int,
 ) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, mergeTimeout)
+	defer cancel()
+
 	var lastErr error
 	for attempt := 1; attempt <= mergeAttempts; attempt++ {
 		if attempt == 1 {
