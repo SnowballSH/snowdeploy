@@ -183,8 +183,9 @@ type fakePR struct {
 
 	// onOpen lets a test see the merged content land on the fake repo;
 	// onMerge lets one observe the span between them.
-	onOpen  func(service string, content []byte)
-	onMerge func()
+	onChecks func(context.Context) error
+	onOpen   func(service string, content []byte)
+	onMerge  func()
 }
 
 func (p *fakePR) OpenManifestPR(
@@ -203,7 +204,12 @@ func (p *fakePR) OpenManifestPR(
 	return n, nil
 }
 
-func (p *fakePR) WaitChecks(_ context.Context, _ int, _ time.Duration) (bool, string, error) {
+func (p *fakePR) WaitChecks(ctx context.Context, _ int, _ time.Duration) (bool, string, error) {
+	if p.onChecks != nil {
+		if err := p.onChecks(ctx); err != nil {
+			return false, "", err
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.checksOK, p.checksDetail, p.checksErr
@@ -667,6 +673,24 @@ func TestProbeFailureRollsBackAndRevertsMain(t *testing.T) {
 	}
 	if !sawRevertChecks {
 		t.Error("no checks event links the revert's own pull request")
+	}
+}
+
+func TestDeployCheckWaitHasDeadline(t *testing.T) {
+	h := newHarness(t, digestA)
+	h.pr.onChecks = func(ctx context.Context) error {
+		if _, ok := ctx.Deadline(); !ok {
+			return errors.New("check wait has no deadline")
+		}
+		return nil
+	}
+	id, _, err := h.engine.Deploy(t.Context(), "web", digestB, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.waitTerminal(t)
+	if e := h.entry(t, id); e.State != journal.StateHealthy {
+		t.Fatalf("deploy = %q (%s), want healthy", e.State, e.Detail)
 	}
 }
 
