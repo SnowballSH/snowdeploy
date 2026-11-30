@@ -408,7 +408,7 @@ func (e *Engine) run(req runRequest) {
 	req.originalRaw = raw
 	req.oldDigest = current.Image.Digest
 
-	prNumber, err := e.opts.PR.OpenManifestPR(ctx, req.service, req.newContent,
+	prNumber, err := e.opts.PR.OpenManifestPR(ctx, req.service, req.originalRaw, req.newContent,
 		prTitle(req.action, req.service, req.newDigest),
 		prBody(req.action, req.service, req.oldDigest, req.newDigest))
 	if err != nil {
@@ -676,7 +676,7 @@ func (e *Engine) revertMain(ctx context.Context, req *runRequest) error {
 func (e *Engine) revertOnce(ctx context.Context, req *runRequest) error {
 	e.lockMergeQueue()
 	defer e.mergeMu.Unlock()
-	prNumber, err := e.opts.PR.OpenManifestPR(ctx, req.service, req.originalRaw,
+	prNumber, err := e.opts.PR.OpenManifestPR(ctx, req.service, req.newContent, req.originalRaw,
 		fmt.Sprintf("revert %s to %s", req.service, shortDigest(req.oldDigest)),
 		fmt.Sprintf(
 			"Automatic revert: %s failed its health probe on %s and was rolled back "+

@@ -264,7 +264,7 @@ func TestOpenManifestPRWritesExactlyOneManifestFile(t *testing.T) {
 	client, _ := newTestApp(t, f)
 
 	content := []byte("name: web\n")
-	pr, err := client.OpenManifestPR(t.Context(), "web", content, "deploy web", "body")
+	pr, err := client.OpenManifestPR(t.Context(), "web", []byte("old"), content, "deploy web", "body")
 	if err != nil {
 		t.Fatalf("OpenManifestPR: %v", err)
 	}
@@ -297,10 +297,24 @@ func TestOpenManifestPRWritesExactlyOneManifestFile(t *testing.T) {
 	}
 }
 
+func TestOpenManifestPRRejectsChangedBaseBeforeItCreatesABranch(t *testing.T) {
+	f := &fakeGitHub{}
+	client, _ := newTestApp(t, f)
+
+	if _, err := client.OpenManifestPR(t.Context(), "web", []byte("stale"), []byte("new"), "revert web", "body"); err == nil {
+		t.Fatal("proposal opened against a changed manifest")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.createdRefs) != 0 || len(f.puts) != 0 {
+		t.Fatalf("created %d branches and wrote %d files for a stale proposal", len(f.createdRefs), len(f.puts))
+	}
+}
+
 func TestOpenManifestPRRejectsBadServiceName(t *testing.T) {
 	f := &fakeGitHub{}
 	client, _ := newTestApp(t, f)
-	if _, err := client.OpenManifestPR(t.Context(), "../../plan/ROADMAP", []byte("x"), "t", "b"); err == nil {
+	if _, err := client.OpenManifestPR(t.Context(), "../../plan/ROADMAP", []byte("old"), []byte("x"), "t", "b"); err == nil {
 		t.Fatal("traversal service name accepted")
 	}
 	f.mu.Lock()
