@@ -183,8 +183,9 @@ type fakePR struct {
 
 	// onOpen lets a test see the merged content land on the fake repo;
 	// onMerge lets one observe the span between them.
-	onOpen  func(service string, content []byte)
-	onMerge func()
+	onChecks func(context.Context) error
+	onOpen   func(service string, content []byte)
+	onMerge  func()
 }
 
 func (p *fakePR) OpenManifestPR(
@@ -203,7 +204,12 @@ func (p *fakePR) OpenManifestPR(
 	return n, nil
 }
 
-func (p *fakePR) WaitChecks(_ context.Context, _ int, _ time.Duration) (bool, string, error) {
+func (p *fakePR) WaitChecks(ctx context.Context, _ int, _ time.Duration) (bool, string, error) {
+	if p.onChecks != nil {
+		if err := p.onChecks(ctx); err != nil {
+			return false, "", err
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.checksOK, p.checksDetail, p.checksErr
@@ -670,6 +676,24 @@ func TestProbeFailureRollsBackAndRevertsMain(t *testing.T) {
 	}
 }
 
+func TestDeployCheckWaitHasDeadline(t *testing.T) {
+	h := newHarness(t, digestA)
+	h.pr.onChecks = func(ctx context.Context) error {
+		if _, ok := ctx.Deadline(); !ok {
+			return errors.New("check wait has no deadline")
+		}
+		return nil
+	}
+	id, _, err := h.engine.Deploy(t.Context(), "web", digestB, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.waitTerminal(t)
+	if e := h.entry(t, id); e.State != journal.StateHealthy {
+		t.Fatalf("deploy = %q (%s), want healthy", e.State, e.Detail)
+	}
+}
+
 // A deploy that waited in the queue must be computed against the manifest as
 // it is when its turn comes, not as it was at click time: the frozen content
 // would silently revert whatever landed in between, and a rollback would
@@ -710,6 +734,11 @@ func TestQueuedDeployProposesAgainstTheManifestAtTheFrontOfTheQueue(t *testing.T
 	e := h.entry(t, second)
 	if e.State != journal.StateRolledBack {
 		t.Fatalf("second deploy = %q (%s), want rolled-back", e.State, e.Detail)
+	}
+
+	if e.OldDigest != digestB || e.NewDigest != digestC {
+		t.Errorf("queued journal digests = %s -> %s, want %s -> %s",
+			e.OldDigest, e.NewDigest, digestB, digestC)
 	}
 
 	opened, _, _ := h.pr.snapshot()
