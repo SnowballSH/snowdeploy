@@ -404,6 +404,13 @@ func (e *Engine) run(req runRequest) {
 				"re-run to propose it against the current file")
 		return
 	}
+	if req.oldDigest != current.Image.Digest {
+		if err := e.opts.Journal.SetDigests(req.id, current.Image.Digest, req.newDigest); err != nil {
+			e.mergeMu.Unlock()
+			e.fail(req, fmt.Sprintf("could not record the current rollback digest: %v", err))
+			return
+		}
+	}
 	req.newContent = fresh
 	req.originalRaw = raw
 	req.oldDigest = current.Image.Digest
