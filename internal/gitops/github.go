@@ -1,6 +1,7 @@
 package gitops
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -29,7 +30,7 @@ const mergeMethod = "squash"
 
 // PRClient is the pull-request half of the merge-first lifecycle.
 type PRClient interface {
-	OpenManifestPR(ctx context.Context, service string, newContent []byte, title, body string) (int, error)
+	OpenManifestPR(ctx context.Context, service string, expectedContent, newContent []byte, title, body string) (int, error)
 	WaitChecks(ctx context.Context, prNumber int, poll time.Duration) (bool, string, error)
 	Merge(ctx context.Context, prNumber int) (string, error)
 	// UpdateBranch brings the pull request's branch up to date with its base.
@@ -144,17 +145,17 @@ func (a *appClient) manifestPath(service string) (string, error) {
 	return path.Join(a.cfg.ManifestDir, service+".yaml"), nil
 }
 
-// branchFor is derived from the content, so re-proposing the same change
+// branchFor is derived from the base and content, so re-proposing the same change
 // reuses the same branch name instead of littering the repository.
 func branchFor(service string, content []byte) string {
 	sum := sha256.Sum256(content)
 	return branchPrefix + service + "-" + hex.EncodeToString(sum[:])[:12]
 }
 
-// OpenManifestPR branches from the base head, writes exactly one manifest, and
-// opens the pull request. It never touches a second path.
+// OpenManifestPR compares the manifest with expectedContent on the exact base
+// commit used for the branch before proposing a single-file change.
 func (a *appClient) OpenManifestPR(
-	ctx context.Context, service string, newContent []byte, title, body string,
+	ctx context.Context, service string, expectedContent, newContent []byte, title, body string,
 ) (int, error) {
 	filePath, err := a.manifestPath(service)
 	if err != nil {
@@ -171,7 +172,15 @@ func (a *appClient) OpenManifestPR(
 	}
 	baseSHA := baseRef.GetObject().GetSHA()
 
-	branch := branchFor(service, newContent)
+	baseContent, _, err := a.readManifest(ctx, c, filePath, baseSHA)
+	if err != nil {
+		return 0, err
+	}
+	if !bytes.Equal(baseContent, expectedContent) {
+		return 0, fmt.Errorf("%s changed on the base branch; re-read the manifest before proposing a change", filePath)
+	}
+
+	branch := branchFor(service, append([]byte(baseSHA), newContent...))
 	_, _, err = c.Git.CreateRef(ctx, a.cfg.Owner, a.cfg.Repo, github.CreateRef{
 		Ref: "refs/heads/" + branch,
 		SHA: baseSHA,
@@ -180,21 +189,24 @@ func (a *appClient) OpenManifestPR(
 		return 0, fmt.Errorf("create branch %s: %w", branch, err)
 	}
 
-	existingSHA, err := a.blobSHA(ctx, c, filePath, branch)
+	content, existingSHA, err := a.readManifest(ctx, c, filePath, branch)
 	if err != nil {
 		return 0, err
 	}
-	opts := &github.RepositoryContentFileOptions{
-		Message: github.Ptr(title),
-		Content: newContent,
-		Branch:  github.Ptr(branch),
-	}
-	if existingSHA != "" {
-		opts.SHA = github.Ptr(existingSHA)
-	}
-	if _, _, err := c.Repositories.CreateFile(
-		ctx, a.cfg.Owner, a.cfg.Repo, filePath, opts); err != nil {
-		return 0, fmt.Errorf("write %s: %w", filePath, err)
+	if !bytes.Equal(content, newContent) {
+		if !bytes.Equal(content, expectedContent) {
+			return 0, fmt.Errorf("%s changed on the proposal branch", filePath)
+		}
+		opts := &github.RepositoryContentFileOptions{
+			Message: github.Ptr(title),
+			Content: newContent,
+			Branch:  github.Ptr(branch),
+			SHA:     github.Ptr(existingSHA),
+		}
+		if _, _, err := c.Repositories.CreateFile(
+			ctx, a.cfg.Owner, a.cfg.Repo, filePath, opts); err != nil {
+			return 0, fmt.Errorf("write %s: %w", filePath, err)
+		}
 	}
 
 	pr, _, err := c.PullRequests.Create(ctx, a.cfg.Owner, a.cfg.Repo, &github.NewPullRequest{
@@ -267,21 +279,22 @@ func (a *appClient) UpdateBranch(ctx context.Context, prNumber int) error {
 	return nil
 }
 
-func (a *appClient) blobSHA(
-	ctx context.Context, c *github.Client, filePath, branch string,
-) (string, error) {
-	file, _, resp, err := c.Repositories.GetContents(
-		ctx, a.cfg.Owner, a.cfg.Repo, filePath, &github.RepositoryContentGetOptions{Ref: branch})
+func (a *appClient) readManifest(
+	ctx context.Context, c *github.Client, filePath, ref string,
+) ([]byte, string, error) {
+	file, _, _, err := c.Repositories.GetContents(
+		ctx, a.cfg.Owner, a.cfg.Repo, filePath, &github.RepositoryContentGetOptions{Ref: ref})
 	if err != nil {
-		if resp != nil && resp.StatusCode == http.StatusNotFound {
-			return "", nil
-		}
-		return "", fmt.Errorf("read %s: %w", filePath, err)
+		return nil, "", fmt.Errorf("read %s: %w", filePath, err)
 	}
-	if file == nil {
-		return "", nil
+	if file == nil || file.GetSHA() == "" {
+		return nil, "", fmt.Errorf("%s is missing or is not a file", filePath)
 	}
-	return file.GetSHA(), nil
+	content, err := file.GetContent()
+	if err != nil {
+		return nil, "", fmt.Errorf("decode %s: %w", filePath, err)
+	}
+	return []byte(content), file.GetSHA(), nil
 }
 
 // WaitChecks polls the head commit's check runs until they all conclude. It

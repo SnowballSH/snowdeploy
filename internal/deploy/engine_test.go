@@ -186,11 +186,18 @@ type fakePR struct {
 	onChecks func(context.Context) error
 	onOpen   func(service string, content []byte)
 	onMerge  func()
+
+	checkBase func(service string, expected []byte) error
 }
 
 func (p *fakePR) OpenManifestPR(
-	_ context.Context, service string, content []byte, title, _ string,
+	_ context.Context, service string, expected, content []byte, title, _ string,
 ) (int, error) {
+	if p.checkBase != nil {
+		if err := p.checkBase(service, expected); err != nil {
+			return 0, err
+		}
+	}
 	p.mu.Lock()
 	p.next++
 	n := p.next
@@ -1610,5 +1617,35 @@ func TestConvergeDoesNotJoinAPendingDeployAtTheSameDigest(t *testing.T) {
 
 	if e := h.entry(t, converge); e.State != journal.StateHealthy {
 		t.Errorf("converge state = %q (%s), want healthy", e.State, e.Detail)
+	}
+}
+
+func TestRevertKeepsAnInterveningManifestEdit(t *testing.T) {
+	h := newHarness(t, digestA)
+	current := []byte(manifestYAML(digestB) + "# edited while the health check was running\n")
+	h.repo.merge("web", current)
+	h.pr.checkBase = func(service string, expected []byte) error {
+		_, raw, err := h.repo.Manifest(service)
+		if err != nil {
+			return err
+		}
+		if string(raw) != string(expected) {
+			return errors.New("manifest changed")
+		}
+		return nil
+	}
+	req := runRequest{
+		service:     "web",
+		oldDigest:   digestA,
+		newDigest:   digestB,
+		originalRaw: []byte(manifestYAML(digestA)),
+		newContent:  []byte(manifestYAML(digestB)),
+	}
+	if err := h.engine.revertOnce(t.Context(), &req); err == nil {
+		t.Fatal("revert ignored the intervening manifest edit")
+	}
+	opened, _, _ := h.pr.snapshot()
+	if len(opened) != 0 {
+		t.Fatalf("opened %d PRs, want none", len(opened))
 	}
 }
