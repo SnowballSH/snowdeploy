@@ -64,6 +64,20 @@ If step 1 fails too, the receipt is `failed` and carries both errors. Nothing
 is retried silently and nothing is hidden: there is no alert transport, so the
 journal, the event stream, and the metrics are the whole notification path.
 
+### What happens when the daemon stops mid-deploy
+
+Every run lives under the daemon's lifetime context, so a shutdown cancels an
+apply in progress. That cancellation is not a failed probe and is not rolled
+back: the rollback would run on the same dead context, write the old unit
+file, and then fail every restart, leaving the unit, the container and main
+naming three different things. The run instead finishes `failed`, says it was
+interrupted, and leaves the host for a converge to bring to what main pins.
+
+A run the process never got to finish at all is closed out at the next start.
+If its row carries a merge commit, main already pins its digest — re-running
+the deploy would be refused as already at that digest — so the receipt points
+at Converge rather than at a re-run.
+
 ## The safety model, and where it is enforced
 
 The manifest checks (`Manifest.Validate`) constrain what an operator can write.

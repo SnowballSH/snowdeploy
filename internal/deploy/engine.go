@@ -395,7 +395,7 @@ func (e *Engine) run(req runRequest) {
 			"main already pins %s but the host does not run it; applying the merged manifest",
 			req.newDigest))
 		if applyErr := e.applyMerged(ctx, req); applyErr != nil {
-			e.rollback(ctx, req, applyErr)
+			e.undoFailedApply(ctx, req, applyErr)
 			return
 		}
 		e.finish(req, StateHealthy, fmt.Sprintf(
@@ -465,6 +465,24 @@ func (e *Engine) run(req runRequest) {
 		return
 	}
 
+	e.undoFailedApply(ctx, req, applyErr)
+}
+
+// undoFailedApply rolls a failed apply back — unless the daemon is shutting
+// down. A cancelled base context fails the apply whatever the service's
+// health, and every restart the rollback would issue dies on the same context
+// after the old unit file is already written, leaving the unit, the container
+// and main each naming a different digest. Stopping here leaves two of the
+// three agreeing, which a converge after the restart settles.
+func (e *Engine) undoFailedApply(ctx context.Context, req runRequest, applyErr error) {
+	if e.baseCtx.Err() != nil {
+		e.fail(req, fmt.Sprintf(
+			"the deploy was interrupted by shutdown while applying %s (%v); "+
+				"nothing was rolled back and main pins %s — once the daemon is "+
+				"back, Converge will reapply what main pins",
+			shortDigest(req.newDigest), applyErr, shortDigest(req.newDigest)))
+		return
+	}
 	e.rollback(ctx, req, applyErr)
 }
 

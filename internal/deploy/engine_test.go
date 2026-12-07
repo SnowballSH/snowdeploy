@@ -352,6 +352,24 @@ func (i *fakeInspector) RunningImage(_ context.Context, service string) (string,
 	return d, nil
 }
 
+// shutdownApplier applies like the fake it wraps and then behaves as the real
+// one does when the daemon is told to stop mid-apply: the base context is
+// cancelled underneath it and it returns that context's error.
+type shutdownApplier struct {
+	*fakeApplier
+	shutdown context.CancelFunc
+}
+
+func (a shutdownApplier) Apply(
+	ctx context.Context, m *manifest.Manifest, tmpl string, onPhase reconcile.PhaseFunc,
+) error {
+	if err := a.fakeApplier.Apply(ctx, m, tmpl, onPhase); err != nil {
+		return err
+	}
+	a.shutdown()
+	return ctx.Err()
+}
+
 // ---- harness ---------------------------------------------------------------
 
 type harness struct {
@@ -909,6 +927,48 @@ func TestQueuedDeployFailsWhenTheManifestChangedShape(t *testing.T) {
 	opened, _, _ := h.pr.snapshot()
 	if len(opened) != 1 {
 		t.Fatalf("the refused deploy still opened a proposal: %d PRs", len(opened))
+	}
+}
+
+// A shutdown mid-apply is not a failed probe. Rolling back on the cancelled
+// context would rewrite the old unit file and then fail every restart, so the
+// run must stop where it is and say how the host is brought back to main.
+func TestShutdownDuringApplyFailsTheRunWithoutRollingBack(t *testing.T) {
+	h := newHarness(t, digestA)
+	baseCtx, shutdown := context.WithCancel(t.Context())
+	defer shutdown()
+	h.engine.baseCtx = baseCtx
+	h.engine.opts.Applier = shutdownApplier{fakeApplier: h.applier, shutdown: shutdown}
+
+	id, _, err := h.engine.Deploy(t.Context(), "web", digestB, "admin")
+	if err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	h.waitTerminal(t)
+	h.engine.Wait()
+
+	if applied := h.applier.calls(); len(applied) != 1 || applied[0] != digestB {
+		t.Fatalf("applied = %v, want the one interrupted apply of %s and no restore",
+			applied, digestB)
+	}
+	for _, ev := range h.eventList() {
+		if strings.Contains(ev.Detail, "probe failed; restoring") {
+			t.Errorf("a shutdown was treated as a failed probe: %s %q", ev.State, ev.Detail)
+		}
+	}
+	if opened, _, _ := h.pr.snapshot(); len(opened) != 1 {
+		t.Errorf("opened %d PRs, want the deploy alone and no revert", len(opened))
+	}
+
+	e := h.entry(t, id)
+	if e.State != journal.StateFailed {
+		t.Fatalf("journal state = %q (%s), want failed", e.State, e.Detail)
+	}
+	if !strings.Contains(e.Detail, "interrupted by shutdown") {
+		t.Errorf("detail does not say the deploy was interrupted: %q", e.Detail)
+	}
+	if !strings.Contains(e.Detail, "Converge will reapply what main pins") {
+		t.Errorf("detail does not name the remedy: %q", e.Detail)
 	}
 }
 
