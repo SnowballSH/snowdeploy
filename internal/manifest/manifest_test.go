@@ -238,6 +238,85 @@ func TestValidateRejectsNegativeTimeout(t *testing.T) {
 	}
 }
 
+func TestValidateRestrictsName(t *testing.T) {
+	for _, name := range []string{"web", "llm-gateway", "snowblog-web", "0web"} {
+		m := valid(t)
+		m.Name = name
+		if err := m.Validate(lim()); err != nil {
+			t.Errorf("name %q rejected: %v", name, err)
+		}
+	}
+	for _, name := range []string{
+		"Web", "web_1", "-web", "web.service", "web/../api", "web api", "web\n", " web",
+	} {
+		m := valid(t)
+		m.Name = name
+		if err := m.Validate(lim()); err == nil {
+			t.Errorf("name %q accepted", name)
+		}
+	}
+}
+
+// unitStringFields sets each manifest string a template can interpolate, so a
+// rule about all of them is proven against every one.
+var unitStringFields = map[string]func(m *Manifest, value string){
+	"name":             func(m *Manifest, v string) { m.Name = v },
+	"description":      func(m *Manifest, v string) { m.Description = v },
+	"image.repository": func(m *Manifest, v string) { m.Image.Repository = v },
+	"image.digest":     func(m *Manifest, v string) { m.Image.Digest = v },
+	"template":         func(m *Manifest, v string) { m.Template = v },
+	"network":          func(m *Manifest, v string) { m.Network = v },
+	"health.url":       func(m *Manifest, v string) { m.Health.URL = v },
+	"env key":          func(m *Manifest, v string) { m.Env = map[string]string{v: "production"} },
+	"env value":        func(m *Manifest, v string) { m.Env = map[string]string{"MODE": v} },
+	"env file":         func(m *Manifest, v string) { m.EnvFiles = []string{v} },
+	"volume":           func(m *Manifest, v string) { m.Volumes = []string{v} },
+}
+
+func TestValidateRejectsControlCharactersInEveryString(t *testing.T) {
+	for field, set := range unitStringFields {
+		for _, control := range []string{"\n", "\r", "\t", "\x00", "\x1b", "\x7f"} {
+			m := valid(t)
+			set(m, "a"+control+"b")
+			// No limits: the control character must be refused for itself, not
+			// because the value also falls outside a path prefix.
+			if err := m.Validate(Limits{}); err == nil {
+				t.Errorf("%s containing %q accepted", field, control)
+			}
+		}
+	}
+}
+
+func TestValidateRejectsTrailingBackslashInEveryString(t *testing.T) {
+	for field, set := range unitStringFields {
+		m := valid(t)
+		set(m, `a\`)
+		if err := m.Validate(Limits{}); err == nil {
+			t.Errorf("%s ending in a backslash accepted", field)
+		}
+	}
+}
+
+func TestValidateAcceptsABackslashInsideAValue(t *testing.T) {
+	m := valid(t)
+	m.Env = map[string]string{"PATTERN": `^\d+$`}
+	if err := m.Validate(lim()); err != nil {
+		t.Fatalf("a backslash that does not end the value was rejected: %v", err)
+	}
+}
+
+func TestValidateRejectsAnEnvValueCarryingUnitLines(t *testing.T) {
+	m := valid(t)
+	m.Env = map[string]string{"MODE": "a\n[Service]\nExecStartPre=/bin/true"}
+	err := m.Validate(lim())
+	if err == nil {
+		t.Fatal("an env value carrying a [Service] section was accepted")
+	}
+	if !strings.Contains(err.Error(), "MODE") {
+		t.Errorf("error does not name the offending env key: %v", err)
+	}
+}
+
 const cleanUnit = `[Unit]
 Description=web
 
@@ -323,5 +402,48 @@ func TestRenderedRejectsUnpinnedImage(t *testing.T) {
 func TestRenderedIgnoresComments(t *testing.T) {
 	if err := ValidateRendered("# Privileged=true\n; AddCapability=NET_ADMIN\n"); err != nil {
 		t.Fatalf("commented-out forbidden keys rejected: %v", err)
+	}
+}
+
+func TestRenderedRejectsAnEscapeOnAContinuedLine(t *testing.T) {
+	for _, unit := range []string{
+		"PodmanArgs=--stop-timeout=30 \\\n  --privileged\n",
+		"PodmanArgs=--stop-timeout=30 \\\n  --memory=1g \\\n  --cap-add=NET_ADMIN\n",
+		"PublishPort=\\\n0.0.0.0:8082:8082\n",
+	} {
+		if err := ValidateRendered(unit); err == nil {
+			t.Errorf("escape on a continued line accepted: %q", unit)
+		}
+	}
+}
+
+func TestRenderedAcceptsAHarmlessContinuation(t *testing.T) {
+	unit := "PodmanArgs=--stop-timeout=30 \\\n  --memory=1g\nPublishPort=127.0.0.1:8080:8080\n"
+	if err := ValidateRendered(unit); err != nil {
+		t.Fatalf("harmless continuation rejected: %v", err)
+	}
+}
+
+// Joining must not hide a line from the rules: systemd does not continue a
+// comment, nor a line whose final backslash is itself escaped, so the line
+// after either is a line of its own.
+func TestRenderedStillSeesTheLineAfterABackslash(t *testing.T) {
+	for _, unit := range []string{
+		"# a comment ending in a backslash \\\nPrivileged=true\n",
+		"Environment=PATTERN=a\\\\\nPrivileged=true\n",
+	} {
+		if err := ValidateRendered(unit); err == nil {
+			t.Errorf("forbidden key after a backslash accepted: %q", unit)
+		}
+	}
+}
+
+func TestRenderedReportsAContinuedEscapeOnce(t *testing.T) {
+	err := ValidateRendered("PodmanArgs=--privileged \\\n  --memory=1g\n")
+	if err == nil {
+		t.Fatal("PodmanArgs=--privileged accepted")
+	}
+	if n := strings.Count(err.Error(), "--privileged"); n != 1 {
+		t.Errorf("the escape is reported %d times, want once: %v", n, err)
 	}
 }

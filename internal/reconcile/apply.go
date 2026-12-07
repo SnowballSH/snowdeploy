@@ -19,8 +19,9 @@ const (
 type PhaseFunc func(phase string)
 
 // Applier walks one manifest onto the host. The order is load-bearing: the
-// rendered unit is validated before it is written, so a template that escapes
-// the manifest rules never reaches the unit directory at all.
+// manifest is validated before it is rendered and the rendered unit before it
+// is written, so a manifest value that would add a unit line, or a render that
+// trips a deny rule, never reaches the unit directory at all.
 type Applier struct {
 	S             Systemd
 	Lim           manifest.Limits

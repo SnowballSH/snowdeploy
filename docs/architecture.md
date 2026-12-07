@@ -91,11 +91,20 @@ tracks.
 
 ## The safety model, and where it is enforced
 
-The manifest checks (`Manifest.Validate`) constrain what an operator can write.
-The rendered checks (`ValidateRendered`) constrain what a *template* can
-produce — a separate problem, because a clean manifest rendered through a
-hostile or careless template could still yield a privileged container or a
-public listener.
+The manifest checks (`Manifest.Validate`) constrain what an operator can write,
+and keep every manifest string on the one unit line its template writes it
+into: no control characters, no trailing backslash, a `name` limited to
+`[a-z0-9-]`, and (in `Repo.Manifest`) a `name` equal to the manifest's file
+name. A manifest value therefore cannot add a key, a section, or a
+continuation of its own.
+
+The rendered checks (`ValidateRendered`) are deny rules over the rendered
+text, with continuation lines joined: no privileged container, no public
+listener, no unpinned image. They catch a careless template, which a clean
+manifest alone would not. They are not a unit parser and do not contain a
+hostile template — templates are trusted, reviewed with the same care as code,
+and legitimately set keys such as `ExecStartPre=`, `User=`, `UserNS=` and
+their own `Volume=` and `PublishPort=` lines.
 
 `reconcile.Applier.Apply` runs them in this order:
 

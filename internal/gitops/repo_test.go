@@ -155,6 +155,27 @@ func TestSyncDiscardsLocalEdits(t *testing.T) {
 	}
 }
 
+// Callers address a service by its manifest's file name, while the unit and
+// the container take the name written inside it. A manifest whose two names
+// differ would be applied over another service's unit.
+func TestManifestRejectsANameThatIsNotTheFileName(t *testing.T) {
+	remote, push := fixtureRemote(t)
+	r := newTestRepo(t, remote)
+	push("deploy/manifests/web.yaml",
+		strings.Replace(fixtureManifest, "name: web", "name: other", 1))
+
+	if _, err := r.Sync(t.Context()); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	_, _, err := r.Manifest("web")
+	if err == nil {
+		t.Fatal(`web.yaml naming itself "other" was accepted as the manifest for web`)
+	}
+	if !strings.Contains(err.Error(), "other") {
+		t.Errorf("error does not name the mismatched name: %v", err)
+	}
+}
+
 func TestTemplateReturnsCommittedBytes(t *testing.T) {
 	remote, _ := fixtureRemote(t)
 	r := newTestRepo(t, remote)
