@@ -226,7 +226,10 @@ func (r *Repo) auth(ctx context.Context) (*githttp.BasicAuth, error) {
 	return &githttp.BasicAuth{Username: "x-access-token", Password: token}, nil
 }
 
-// Manifest returns a service's parsed manifest and the exact bytes on disk.
+// Manifest returns a service's parsed manifest and the exact bytes on disk. The
+// file name is how every caller addresses the service, while the name inside
+// the file is what the unit and the container are called, so a manifest whose
+// two names differ is refused rather than applied over another service's unit.
 func (r *Repo) Manifest(service string) (*manifest.Manifest, []byte, error) {
 	raw, err := r.readRelative(r.cfg.ManifestDir, service+".yaml", service)
 	if err != nil {
@@ -235,6 +238,11 @@ func (r *Repo) Manifest(service string) (*manifest.Manifest, []byte, error) {
 	m, err := manifest.Parse(raw)
 	if err != nil {
 		return nil, nil, fmt.Errorf("manifest %s: %w", service, err)
+	}
+	if m.Name != service {
+		return nil, nil, fmt.Errorf(
+			"manifest %s: name %q does not match the file name %q",
+			service, m.Name, service)
 	}
 	return m, raw, nil
 }

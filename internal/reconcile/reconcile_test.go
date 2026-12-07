@@ -168,6 +168,175 @@ func TestApplyRefusesNonLoopbackPublishBeforeWriting(t *testing.T) {
 	}
 }
 
+// A manifest value is data for one unit line. One that brings lines of its own
+// is refused by the manifest check, before any template renders it.
+func TestApplyRefusesInjectedUnitLinesBeforeWriting(t *testing.T) {
+	cases := map[string]func(*manifest.Manifest){
+		"env value carrying a section": func(m *manifest.Manifest) {
+			m.Env["MODE"] = "a\n[Service]\nExecStartPre=/bin/true"
+		},
+		"env value ending in a backslash": func(m *manifest.Manifest) {
+			m.Env["MODE"] = `production \`
+		},
+		"volume carrying a key": func(m *manifest.Manifest) {
+			m.Volumes = []string{"/srv/acme/web:/data\nPrivileged=true"}
+		},
+		"description carrying a key": func(m *manifest.Manifest) {
+			m.Description = "web\nPodmanArgs=--privileged"
+		},
+	}
+	for label, inject := range cases {
+		t.Run(label, func(t *testing.T) {
+			f := newFakeSystemd()
+			a := &Applier{S: f}
+
+			m := testManifest()
+			inject(m)
+			err := a.Apply(t.Context(), m, fleetTemplate, nil)
+			if err == nil {
+				t.Fatal("Apply accepted a manifest value that adds unit lines")
+			}
+			if !strings.Contains(err.Error(), "manifest web is invalid") {
+				t.Errorf("the refusal did not come from the manifest check: %v", err)
+			}
+			if calls := f.recorded(); len(calls) != 0 {
+				t.Fatalf("host was touched despite the gate: %v", calls)
+			}
+		})
+	}
+}
+
+// fleetTemplate carries what the templates this daemon really deploys set and
+// no rule may refuse: a pre-start hook, in-container root, a keep-id user
+// namespace, a fixed address, the template's own volumes and publishes, and a
+// podman argument.
+const fleetTemplate = `[Unit]
+Description={{.UnitDescription}}
+Requires={{.Network}}-network.service
+After={{.Network}}-network.service
+
+[Container]
+ContainerName={{.Name}}
+Image={{.Image.Repository}}@{{.Image.Digest}}
+Network={{.Network}}.network
+IP=10.89.20.2
+PublishPort=127.0.0.1:{{.Port}}:8090
+PublishPort=127.0.0.1:9104:9104
+{{- range $name, $value := .Env}}
+Environment={{$name}}={{$value}}
+{{- end}}
+{{- range .EnvFiles}}
+EnvironmentFile={{.}}
+{{- end}}
+UserNS=keep-id:uid=10001,gid=10001
+{{- range .Volumes}}
+Volume={{.}}
+{{- end}}
+Volume=%t/llm-gateway/anthropic-key:/secrets/anthropic-key:ro,Z
+User=0
+Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16M
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=ALL
+LogDriver=journald
+# Quadlet in podman 4.9 has no StopTimeout= key.
+PodmanArgs=--stop-timeout=30
+
+[Service]
+RuntimeDirectory=llm-gateway
+ExecStartPre=/home/snowapps/.local/bin/llm-gateway-render-secret
+Restart=on-failure
+RestartSec=5s
+MemoryMax=512M
+CPUQuota=100%
+TasksMax=256
+
+[Install]
+WantedBy=default.target
+`
+
+// fleetManifest has the value shapes real manifests carry: a hyphenated name,
+// punctuation in the description, URLs, comma lists and addresses in env
+// values, a named volume, and host volumes with mount options.
+const fleetManifest = `name: llm-gateway
+description: SnowSys LLM gateway (modelgate), the fleet's model proxy
+image:
+  repository: ghcr.io/snowballsh/modelgate
+  digest: ` + testDigest + `
+template: llm-gateway.container.tmpl
+port: 8090
+network: llm-net
+env:
+  PUBLIC_ADDR: 0.0.0.0:8090
+  ALLOWED_HOSTS: llm.example.com,127.0.0.1
+  ORIGIN: https://llm.example.com/v1
+  MODELS_CONFIG_FILE: /config/models.json
+  BUDGET_MONTHLY_USD: "225"
+  WARM_UP: "off"
+env_files:
+  - /srv/snowsys/llm-gateway/gateway.env
+volumes:
+  - llm-gateway-data.volume:/data
+  - /srv/snowsys/llm-gateway/data:/data:Z
+  - /srv/snowsys/llm-gateway/config/models.json:/config/models.json:ro,Z
+  - /home/snowapps/.config/llm-gateway/admin-token:/run/llm-gateway/admin-token:ro
+health:
+  url: http://127.0.0.1:9104/ready
+  timeout: 60s
+`
+
+// The injection rules must cost a legitimate deploy nothing: everything a real
+// manifest and template pair says still reaches the unit, line for line.
+func TestApplyAcceptsWhatRealManifestsAndTemplatesCarry(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	m, err := manifest.Parse([]byte(fleetManifest))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	m.Health.URL = srv.URL + "/ready"
+
+	f := newFakeSystemd()
+	a := &Applier{S: f, Lim: manifest.Limits{
+		VolumePrefixes:  []string{"/srv/snowsys/", "/home/snowapps/"},
+		EnvFilePrefixes: []string{"/srv/snowsys/"},
+	}}
+	if err := a.Apply(t.Context(), m, fleetTemplate, nil); err != nil {
+		t.Fatalf("Apply refused a legitimate manifest and template: %v", err)
+	}
+
+	unit := f.units["llm-gateway.container"]
+	for _, want := range []string{
+		"Description=SnowSys LLM gateway (modelgate), the fleet's model proxy",
+		"ContainerName=llm-gateway",
+		"Image=ghcr.io/snowballsh/modelgate@" + testDigest,
+		"Network=llm-net.network",
+		"IP=10.89.20.2",
+		"PublishPort=127.0.0.1:8090:8090",
+		"PublishPort=127.0.0.1:9104:9104",
+		"Environment=ALLOWED_HOSTS=llm.example.com,127.0.0.1",
+		"Environment=ORIGIN=https://llm.example.com/v1",
+		"Environment=BUDGET_MONTHLY_USD=225",
+		"Environment=WARM_UP=off",
+		"EnvironmentFile=/srv/snowsys/llm-gateway/gateway.env",
+		"UserNS=keep-id:uid=10001,gid=10001",
+		"Volume=llm-gateway-data.volume:/data",
+		"Volume=/srv/snowsys/llm-gateway/config/models.json:/config/models.json:ro,Z",
+		"Volume=/home/snowapps/.config/llm-gateway/admin-token:/run/llm-gateway/admin-token:ro",
+		"Volume=%t/llm-gateway/anthropic-key:/secrets/anthropic-key:ro,Z",
+		"User=0",
+		"PodmanArgs=--stop-timeout=30",
+		"ExecStartPre=/home/snowapps/.local/bin/llm-gateway-render-secret",
+	} {
+		if !strings.Contains(unit, want+"\n") {
+			t.Errorf("written unit is missing the line %q:\n%s", want, unit)
+		}
+	}
+}
+
 func TestApplyHappyPathCallOrder(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)

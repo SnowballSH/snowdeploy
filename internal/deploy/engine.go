@@ -285,13 +285,12 @@ func (e *Engine) start(
 			e.mu.Unlock()
 		}()
 		e.run(runRequest{
-			id:          id,
-			action:      action,
-			service:     service,
-			oldDigest:   current.Image.Digest,
-			newDigest:   digest,
-			originalRaw: raw,
-			newContent:  newContent,
+			id:         id,
+			action:     action,
+			service:    service,
+			oldDigest:  current.Image.Digest,
+			newDigest:  digest,
+			newContent: newContent,
 		})
 	}()
 	return id, false, nil
@@ -305,13 +304,20 @@ type pendingRun struct {
 }
 
 type runRequest struct {
-	id          int64
-	action      string
-	service     string
-	oldDigest   string
-	newDigest   string
-	originalRaw []byte
-	newContent  []byte
+	id         int64
+	action     string
+	service    string
+	oldDigest  string
+	newDigest  string
+	newContent []byte
+
+	// What a failed probe goes back to, settled at the front of the queue by
+	// planRestore: restoreRaw is the manifest to re-apply and to revert main
+	// to, pinned to restoreDigest. A non-empty noRestore says why there is
+	// nothing to go back to, and such a run fails without a rollback.
+	restoreRaw    []byte
+	restoreDigest string
+	noRestore     string
 
 	// The pull-request trail, filled in as run learns it. Living on the
 	// request means every later emit carries it without re-reading the journal.
@@ -377,6 +383,11 @@ func (e *Engine) run(req runRequest) {
 		return
 	}
 
+	// What a failed probe must restore is what the host runs now, and main's
+	// pin only usually says that: after a rollback whose revert never landed,
+	// main still pins the digest that failed.
+	running := e.runningDigest(ctx, req.service)
+
 	if current.Image.Digest == req.newDigest {
 		// An earlier deploy may have already landed the same digest, and
 		// proposing the change again would be an empty pull request that
@@ -384,14 +395,15 @@ func (e *Engine) run(req runRequest) {
 		// health: during a revert window main still pins the digest that just
 		// failed its probe, and finishing healthy here would poison
 		// LastHealthyDigest with it. Only what is actually running settles it.
-		running, runErr := e.opts.Inspector.RunningImage(ctx, req.service)
 		e.mergeMu.Unlock()
-		if runErr == nil && running == req.newDigest {
+		if running == req.newDigest {
 			e.finish(req, StateHealthy, fmt.Sprintf(
 				"%s was already brought to %s by an earlier deploy; nothing to do",
 				req.service, req.newDigest))
 			return
 		}
+		req.newContent = raw
+		req.planRestore(raw, current.Image.Digest, running)
 		e.emit(req, StateReconciling, fmt.Sprintf(
 			"main already pins %s but the host does not run it; applying the merged manifest",
 			req.newDigest))
@@ -420,10 +432,10 @@ func (e *Engine) run(req runRequest) {
 		}
 	}
 	req.newContent = fresh
-	req.originalRaw = raw
 	req.oldDigest = current.Image.Digest
+	req.planRestore(raw, current.Image.Digest, running)
 
-	prNumber, err := e.openPR(ctx, req.service, req.originalRaw, req.newContent,
+	prNumber, err := e.openPR(ctx, req.service, raw, req.newContent,
 		prTitle(req.action, req.service, req.newDigest),
 		prBody(req.action, req.service, req.oldDigest, req.newDigest))
 	if err != nil {
@@ -474,12 +486,64 @@ func (e *Engine) run(req runRequest) {
 	e.undoFailedApply(ctx, req, applyErr)
 }
 
+// runningDigest is the digest the host runs for a service, or "" when that
+// cannot be read as one.
+func (e *Engine) runningDigest(ctx context.Context, service string) string {
+	running, err := e.opts.Inspector.RunningImage(ctx, service)
+	if err != nil {
+		slog.Info("the running image could not be read at the front of the queue",
+			"service", service, "error", err)
+		return ""
+	}
+	if !digestPattern.MatchString(running) {
+		slog.Info("the running image is not a digest",
+			"service", service, "running", running)
+		return ""
+	}
+	return running
+}
+
+// planRestore settles what a failed probe goes back to. raw is main's manifest
+// at the front of the queue, pinning pinned; running is what the host runs, or
+// "" when unknown.
+//
+// The target is raw re-pinned to the running digest, never bytes frozen at
+// click time and never a pin the host does not run: the first would undo
+// whatever merged while the run queued, the second would "restore" a digest
+// that was not there, possibly the one whose failed probe left main and the
+// host apart. With the running digest unknown, main's pin stands in while this
+// run is about to move it; when main already pins the target there is nothing
+// to tell the two apart, and so nothing to restore.
+func (req *runRequest) planRestore(raw []byte, pinned, running string) {
+	req.restoreRaw, req.restoreDigest, req.noRestore = nil, "", ""
+	switch {
+	case running == req.newDigest:
+		req.noRestore = fmt.Sprintf(
+			"the host was already running %s before this run, under a unit that "+
+				"is recorded nowhere", shortDigest(running))
+	case running == pinned || (running == "" && pinned != req.newDigest):
+		req.restoreRaw, req.restoreDigest = raw, pinned
+	case running == "":
+		req.noRestore = "the digest the host was running could not be read"
+	default:
+		restored, err := setDigest(raw, pinned, running)
+		if err != nil {
+			req.noRestore = fmt.Sprintf(
+				"the manifest could not be re-pinned to the running %s (%v)",
+				shortDigest(running), err)
+			return
+		}
+		req.restoreRaw, req.restoreDigest = restored, running
+	}
+}
+
 // undoFailedApply rolls a failed apply back — unless the daemon is shutting
-// down. A cancelled base context fails the apply whatever the service's
-// health, and every restart the rollback would issue dies on the same context
-// after the old unit file is already written, leaving the unit, the container
-// and main each naming a different digest. Stopping here leaves two of the
-// three agreeing, which a converge after the restart settles.
+// down, or there is nothing to roll back to. A cancelled base context fails
+// the apply whatever the service's health, and every restart the rollback
+// would issue dies on the same context after the old unit file is already
+// written, leaving the unit, the container and main each naming a different
+// digest. Stopping here leaves two of the three agreeing, which a converge
+// after the restart settles.
 func (e *Engine) undoFailedApply(ctx context.Context, req runRequest, applyErr error) {
 	if e.baseCtx.Err() != nil {
 		e.fail(req, fmt.Sprintf(
@@ -487,6 +551,13 @@ func (e *Engine) undoFailedApply(ctx context.Context, req runRequest, applyErr e
 				"nothing was rolled back and main pins %s — once the daemon is "+
 				"back, Converge will reapply what main pins",
 			shortDigest(req.newDigest), applyErr, shortDigest(req.newDigest)))
+		return
+	}
+	if req.noRestore != "" {
+		e.fail(req, fmt.Sprintf(
+			"%v; nothing was rolled back: %s. Main pins %s — fix the cause and "+
+				"Converge, or deploy a known-good digest",
+			applyErr, req.noRestore, shortDigest(req.newDigest)))
 		return
 	}
 	e.rollback(ctx, req, applyErr)
@@ -649,8 +720,8 @@ func (e *Engine) applyManifest(
 	})
 }
 
-// rollback restores the previously running digest on the host, then brings
-// main back in line with it so the record keeps describing what runs.
+// rollback restores the run's restore target on the host, then brings main in
+// line with it so the record keeps describing what runs.
 //
 // Every event from here on rides on a copy whose pull-request trail is
 // cleared: the proposal those fields point at is the change being undone, and
@@ -661,14 +732,14 @@ func (e *Engine) rollback(ctx context.Context, req runRequest, cause error) {
 	undo.prNumber, undo.prURL, undo.mergeURL = 0, "", ""
 
 	e.emit(undo, StateReconciling, fmt.Sprintf(
-		"probe failed; restoring %s on the host", shortDigest(req.oldDigest)))
+		"probe failed; restoring %s on the host", shortDigest(req.restoreDigest)))
 	if restoreErr := e.restorePrevious(ctx, undo); restoreErr != nil {
 		e.finish(undo, StateFailed, fmt.Sprintf(
 			"%v; the automatic rollback also failed: %v", cause, restoreErr))
 		return
 	}
 
-	detail := fmt.Sprintf("%v; rolled back to %s", cause, req.oldDigest)
+	detail := fmt.Sprintf("%v; rolled back to %s", cause, req.restoreDigest)
 	if err := e.revertMain(ctx, &undo); err != nil {
 		detail += fmt.Sprintf("; main still pins %s and needs a manual revert (%v)",
 			req.newDigest, err)
@@ -680,7 +751,7 @@ func (e *Engine) rollback(ctx context.Context, req runRequest, cause error) {
 }
 
 func (e *Engine) restorePrevious(ctx context.Context, req runRequest) error {
-	m, err := manifest.Parse(req.originalRaw)
+	m, err := manifest.Parse(req.restoreRaw)
 	if err != nil {
 		return fmt.Errorf("parse the previous manifest: %w", err)
 	}
@@ -726,12 +797,12 @@ func (e *Engine) revertMain(ctx context.Context, req *runRequest) error {
 func (e *Engine) revertOnce(ctx context.Context, req *runRequest) error {
 	e.lockMergeQueue()
 	defer e.mergeMu.Unlock()
-	prNumber, err := e.openPR(ctx, req.service, req.newContent, req.originalRaw,
-		fmt.Sprintf("revert %s to %s", req.service, shortDigest(req.oldDigest)),
+	prNumber, err := e.openPR(ctx, req.service, req.newContent, req.restoreRaw,
+		fmt.Sprintf("revert %s to %s", req.service, shortDigest(req.restoreDigest)),
 		fmt.Sprintf(
 			"Automatic revert: %s failed its health probe on %s and was rolled back "+
 				"to %s on the host. This restores the manifest to what is running.",
-			req.service, req.newDigest, req.oldDigest))
+			req.service, req.newDigest, req.restoreDigest))
 	if err != nil {
 		return err
 	}

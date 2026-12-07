@@ -197,9 +197,16 @@ service's page, behind a confirmation that says so.
 - **No privilege escalation.** `AddCapability`, `Privileged`, `AddDevice`, and
   `SecurityLabelDisable` are refused, as are the equivalent escapes through
   `PodmanArgs`.
-- **The rendered unit is the thing checked.** Validation runs on the rendered
-  text, before it is written, so a template cannot smuggle past the manifest
-  rules. A rejected render never touches the unit directory.
+- **Manifest values cannot inject unit lines.** A manifest string carrying a
+  control character (a line break included) or ending in a backslash is
+  refused, and `name` is limited to `[a-z0-9-]` and must equal the manifest's
+  file name. A value therefore stays the value of the one line its template
+  wrote it into.
+- **The rendered unit is checked too.** The deny rules above run on the
+  rendered text, continuation lines joined, before it is written; a rejected
+  render never touches the unit directory. This catches a careless template,
+  not a hostile one: templates are trusted and reviewed like code, and may
+  set anything the deny rules do not name.
 - **Confined host paths.** Volumes and env files must resolve under the
   configured prefixes. A Quadlet named volume (`name.volume`) is exempt: it
   resolves to a podman volume and cannot name a host path.
