@@ -64,6 +64,31 @@ If step 1 fails too, the receipt is `failed` and carries both errors. Nothing
 is retried silently and nothing is hidden: there is no alert transport, so the
 journal, the event stream, and the metrics are the whole notification path.
 
+### What happens when the daemon stops mid-deploy
+
+Every run lives under the daemon's lifetime context, so a shutdown cancels an
+apply in progress. That cancellation is not a failed probe and is not rolled
+back: the rollback would run on the same dead context, write the old unit
+file, and then fail every restart, leaving the unit, the container and main
+naming three different things. The run instead finishes `failed`, says it was
+interrupted, and leaves the host for a converge to bring to what main pins.
+
+A run the process never got to finish at all is closed out at the next start.
+If its row carries a merge commit, main already pins its digest — re-running
+the deploy would be refused as already at that digest — so the receipt points
+at Converge rather than at a re-run.
+
+### When the journal itself cannot be written
+
+The journal is the record, not the control: a write that fails must not decide
+what happens to the host. Every failed write is logged. A receipt is retried a
+few times, since an unwritten one leaves the service reading as mid-deploy
+until the next start. After a merge the run carries on to the apply even if the
+merge commit could not be recorded, because main already pins the new digest.
+Before a merge it is the other way round: a proposal the journal could not
+record is closed and the run fails, so no pull request is left that nothing
+tracks.
+
 ## The safety model, and where it is enforced
 
 The manifest checks (`Manifest.Validate`) constrain what an operator can write.
@@ -91,6 +116,15 @@ services proceed in parallel. `Deploy` and `Rollback` return as soon as the
 journal entry exists, so an HTTP request never blocks for the length of a
 deploy; the work continues under the daemon's lifetime context, not the
 request's.
+
+## Deadlines
+
+A run lives under the daemon's lifetime context, which ends only at shutdown,
+so every call to a peer that could accept a connection and then stall carries
+its own deadline: one mirror sync (token mint, fetch and reset, held under the
+mirror's write lock), opening or closing a proposal, the whole check-and-merge
+wait, and each repository's registry resolve. A stalled peer costs one bounded
+call, not the merge queue or the poll loop.
 
 ## Drift
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"strconv"
 	"strings"
@@ -87,6 +88,10 @@ type Options struct {
 	// attempt, giving GitHub's asynchronous mergeability computation time
 	// to settle.
 	MergeBackoff time.Duration
+	// PRCallTimeout bounds each GitHub call made outside the check wait:
+	// opening a proposal and closing an abandoned one. Zero means
+	// defaultPRCallTimeout.
+	PRCallTimeout time.Duration
 
 	// RepoWebURL is the configuration repository's web address, for example
 	// "https://github.com/acme/config". Events derive their pull-request and
@@ -132,6 +137,9 @@ func New(ctx context.Context, opts Options) *Engine {
 	}
 	if opts.MergeBackoff <= 0 {
 		opts.MergeBackoff = 5 * time.Second
+	}
+	if opts.PRCallTimeout <= 0 {
+		opts.PRCallTimeout = defaultPRCallTimeout
 	}
 	return &Engine{
 		opts:    opts,
@@ -388,7 +396,7 @@ func (e *Engine) run(req runRequest) {
 			"main already pins %s but the host does not run it; applying the merged manifest",
 			req.newDigest))
 		if applyErr := e.applyMerged(ctx, req); applyErr != nil {
-			e.rollback(ctx, req, applyErr)
+			e.undoFailedApply(ctx, req, applyErr)
 			return
 		}
 		e.finish(req, StateHealthy, fmt.Sprintf(
@@ -415,7 +423,7 @@ func (e *Engine) run(req runRequest) {
 	req.originalRaw = raw
 	req.oldDigest = current.Image.Digest
 
-	prNumber, err := e.opts.PR.OpenManifestPR(ctx, req.service, req.originalRaw, req.newContent,
+	prNumber, err := e.openPR(ctx, req.service, req.originalRaw, req.newContent,
 		prTitle(req.action, req.service, req.newDigest),
 		prBody(req.action, req.service, req.oldDigest, req.newDigest))
 	if err != nil {
@@ -425,7 +433,9 @@ func (e *Engine) run(req runRequest) {
 	}
 	if err := e.opts.Journal.SetPR(req.id, prNumber); err != nil {
 		e.mergeMu.Unlock()
-		e.fail(req, fmt.Sprintf("could not record the pull request: %v", err))
+		detail := fmt.Sprintf("could not record the pull request: %v", err)
+		e.closePR(ctx, prNumber, "snowdeploy abandoned this change: "+detail)
+		e.fail(req, detail)
 		return
 	}
 	req.prNumber = prNumber
@@ -441,9 +451,12 @@ func (e *Engine) run(req runRequest) {
 		e.fail(req, err.Error())
 		return
 	}
+	// The merge has happened whether or not the journal learns its SHA, and
+	// main now pins a digest the host does not run. Failing here would strand
+	// that gap with neither an apply nor a revert, over a bookkeeping field.
 	if err := e.opts.Journal.SetMergeSHA(req.id, mergeSHA); err != nil {
-		e.fail(req, fmt.Sprintf("could not record the merge: %v", err))
-		return
+		slog.Error("the journal did not record the merge commit; applying the merged manifest anyway",
+			"journalId", req.id, "service", req.service, "mergeSha", mergeSHA, "error", err)
 	}
 	if e.opts.RepoWebURL != "" {
 		req.mergeURL = e.opts.RepoWebURL + "/commit/" + mergeSHA
@@ -458,6 +471,24 @@ func (e *Engine) run(req runRequest) {
 		return
 	}
 
+	e.undoFailedApply(ctx, req, applyErr)
+}
+
+// undoFailedApply rolls a failed apply back — unless the daemon is shutting
+// down. A cancelled base context fails the apply whatever the service's
+// health, and every restart the rollback would issue dies on the same context
+// after the old unit file is already written, leaving the unit, the container
+// and main each naming a different digest. Stopping here leaves two of the
+// three agreeing, which a converge after the restart settles.
+func (e *Engine) undoFailedApply(ctx context.Context, req runRequest, applyErr error) {
+	if e.baseCtx.Err() != nil {
+		e.fail(req, fmt.Sprintf(
+			"the deploy was interrupted by shutdown while applying %s (%v); "+
+				"nothing was rolled back and main pins %s — once the daemon is "+
+				"back, Converge will reapply what main pins",
+			shortDigest(req.newDigest), applyErr, shortDigest(req.newDigest)))
+		return
+	}
 	e.rollback(ctx, req, applyErr)
 }
 
@@ -469,6 +500,12 @@ const mergeAttempts = 3
 
 // Bound the time a proposal can hold the shared queue waiting for CI.
 const mergeTimeout = 30 * time.Minute
+
+// defaultPRCallTimeout bounds opening or closing a proposal. Opening runs
+// while the shared merge queue is held, so a GitHub that accepts the
+// connection and then stalls would otherwise park every service's deploys
+// behind it until shutdown.
+const defaultPRCallTimeout = 2 * time.Minute
 
 // mergeThroughChecks waits for the proposal's checks and merges it, updating
 // the branch and re-running the checks when the base has moved underneath it.
@@ -689,7 +726,7 @@ func (e *Engine) revertMain(ctx context.Context, req *runRequest) error {
 func (e *Engine) revertOnce(ctx context.Context, req *runRequest) error {
 	e.lockMergeQueue()
 	defer e.mergeMu.Unlock()
-	prNumber, err := e.opts.PR.OpenManifestPR(ctx, req.service, req.newContent, req.originalRaw,
+	prNumber, err := e.openPR(ctx, req.service, req.newContent, req.originalRaw,
 		fmt.Sprintf("revert %s to %s", req.service, shortDigest(req.oldDigest)),
 		fmt.Sprintf(
 			"Automatic revert: %s failed its health probe on %s and was rolled back "+
@@ -773,14 +810,49 @@ func (e *Engine) lock(ctx context.Context, service string) (func(), error) {
 
 func (e *Engine) emit(req runRequest, state, detail string) {
 	detail = req.detailPrefix + detail
-	_ = e.opts.Journal.Progress(req.id, state, detail)
+	if err := e.opts.Journal.Progress(req.id, state, detail); err != nil {
+		slog.Warn("the journal did not record a deploy's progress",
+			"journalId", req.id, "service", req.service, "state", state, "error", err)
+	}
 	e.notify(event(req, state, detail))
 }
 
 func (e *Engine) finish(req runRequest, state, detail string) {
 	detail = req.detailPrefix + detail
-	_ = e.opts.Journal.Finish(req.id, state, detail)
+	e.writeReceipt(req, state, detail)
 	e.notify(event(req, state, detail))
+}
+
+// finishAttempts bounds how often a receipt write is tried. An unwritten
+// receipt leaves the row unfinished, and the service reads as mid-deploy
+// until the next start closes the row out — worth a few tries, not a loop
+// that would hold the service's queue behind a journal that is truly gone.
+const finishAttempts = 3
+
+const finishRetryBackoff = 100 * time.Millisecond
+
+// writeReceipt finishes the run's journal row, retrying a transient failure.
+// A row that is already finished or does not exist will not change on a
+// second try, so those two answers end it at once.
+func (e *Engine) writeReceipt(req runRequest, state, detail string) {
+	for attempt := 1; ; attempt++ {
+		err := e.opts.Journal.Finish(req.id, state, detail)
+		if err == nil {
+			return
+		}
+		settled := errors.Is(err, journal.ErrAlreadyFinished) ||
+			errors.Is(err, journal.ErrNotFound)
+		if settled || attempt == finishAttempts {
+			slog.Error("the journal did not record a deploy's receipt",
+				"journalId", req.id, "service", req.service, "state", state,
+				"detail", detail, "attempts", attempt, "error", err)
+			return
+		}
+		slog.Warn("the journal did not record a deploy's receipt; retrying",
+			"journalId", req.id, "service", req.service, "state", state,
+			"attempt", attempt, "error", err)
+		time.Sleep(finishRetryBackoff)
+	}
 }
 
 func event(req runRequest, state, detail string) Event {
@@ -807,7 +879,18 @@ func (e *Engine) notify(ev Event) {
 	}
 }
 
+// openPR proposes a manifest change under the per-call deadline.
+func (e *Engine) openPR(
+	ctx context.Context, service string, expected, content []byte, title, body string,
+) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, e.opts.PRCallTimeout)
+	defer cancel()
+	return e.opts.PR.OpenManifestPR(ctx, service, expected, content, title, body)
+}
+
 func (e *Engine) closePR(ctx context.Context, prNumber int, comment string) {
+	ctx, cancel := context.WithTimeout(ctx, e.opts.PRCallTimeout)
+	defer cancel()
 	if err := e.opts.PR.ClosePR(ctx, prNumber, comment); err != nil {
 		// Nothing to escalate to: the failure is already the journalled outcome.
 		_ = err

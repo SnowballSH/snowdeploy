@@ -199,6 +199,98 @@ func TestPreviousHealthyDigestWithOnlyTheCurrentOne(t *testing.T) {
 	}
 }
 
+// healthyHistory journals one healthy receipt per step, a minute apart, each
+// moving the service from the previous step's digest to its own.
+func healthyHistory(t *testing.T, j *Journal, steps ...Entry) {
+	t.Helper()
+	for i, step := range steps {
+		e := sample()
+		e.Action = step.Action
+		e.OldDigest = step.OldDigest
+		e.NewDigest = step.NewDigest
+		e.StartedAt = e.StartedAt.Add(time.Duration(i) * time.Minute)
+		id, err := j.Begin(e)
+		if err != nil {
+			t.Fatalf("Begin step %d: %v", i, err)
+		}
+		if err := j.Finish(id, StateHealthy, ""); err != nil {
+			t.Fatalf("Finish step %d: %v", i, err)
+		}
+	}
+}
+
+// After A, B, C and a rollback from C to B, the digest behind B is A. C is
+// the digest the operator just abandoned: picking it would roll forward.
+func TestPreviousHealthyDigestSkipsADigestThatWasRolledAwayFrom(t *testing.T) {
+	j := open(t)
+	healthyHistory(t, j,
+		Entry{Action: ActionDeploy, OldDigest: "", NewDigest: "sha256:a"},
+		Entry{Action: ActionDeploy, OldDigest: "sha256:a", NewDigest: "sha256:b"},
+		Entry{Action: ActionDeploy, OldDigest: "sha256:b", NewDigest: "sha256:c"},
+		Entry{Action: ActionRollback, OldDigest: "sha256:c", NewDigest: "sha256:b"},
+	)
+
+	got, err := j.PreviousHealthyDigest("web", "sha256:b")
+	if err != nil {
+		t.Fatalf("PreviousHealthyDigest: %v", err)
+	}
+	if got != "sha256:a" {
+		t.Errorf("PreviousHealthyDigest = %q, want sha256:a (not the abandoned sha256:c)", got)
+	}
+}
+
+// Being rolled away from is not permanent: a digest that later went healthy
+// again is a legitimate rollback target for whatever replaced it.
+func TestPreviousHealthyDigestRequalifiesARedeployedDigest(t *testing.T) {
+	j := open(t)
+	healthyHistory(t, j,
+		Entry{Action: ActionDeploy, OldDigest: "", NewDigest: "sha256:a"},
+		Entry{Action: ActionDeploy, OldDigest: "sha256:a", NewDigest: "sha256:b"},
+		Entry{Action: ActionDeploy, OldDigest: "sha256:b", NewDigest: "sha256:c"},
+		Entry{Action: ActionRollback, OldDigest: "sha256:c", NewDigest: "sha256:b"},
+		Entry{Action: ActionDeploy, OldDigest: "sha256:b", NewDigest: "sha256:c"},
+		Entry{Action: ActionDeploy, OldDigest: "sha256:c", NewDigest: "sha256:d"},
+	)
+
+	got, err := j.PreviousHealthyDigest("web", "sha256:d")
+	if err != nil {
+		t.Fatalf("PreviousHealthyDigest: %v", err)
+	}
+	if got != "sha256:c" {
+		t.Errorf("PreviousHealthyDigest = %q, want the redeployed sha256:c", got)
+	}
+}
+
+// A rollback that did not end healthy abandoned nothing: the service was
+// restored to the digest it tried to leave.
+func TestPreviousHealthyDigestIgnoresARollbackThatDidNotLand(t *testing.T) {
+	j := open(t)
+	healthyHistory(t, j,
+		Entry{Action: ActionDeploy, OldDigest: "", NewDigest: "sha256:a"},
+		Entry{Action: ActionDeploy, OldDigest: "sha256:a", NewDigest: "sha256:b"},
+	)
+	failed := sample()
+	failed.Action = ActionRollback
+	failed.OldDigest = "sha256:b"
+	failed.NewDigest = "sha256:a"
+	failed.StartedAt = failed.StartedAt.Add(time.Hour)
+	id, err := j.Begin(failed)
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	if err := j.Finish(id, StateFailed, "checks red"); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+
+	got, err := j.PreviousHealthyDigest("web", "sha256:c")
+	if err != nil {
+		t.Fatalf("PreviousHealthyDigest: %v", err)
+	}
+	if got != "sha256:b" {
+		t.Errorf("PreviousHealthyDigest = %q, want sha256:b", got)
+	}
+}
+
 func TestUnfinishedReturnsOnlyOpenRowsOldestFirst(t *testing.T) {
 	j := open(t)
 

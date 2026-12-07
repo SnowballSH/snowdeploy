@@ -182,17 +182,26 @@ type fakePR struct {
 	updateErr     error
 
 	// onOpen lets a test see the merged content land on the fake repo;
-	// onMerge lets one observe the span between them.
-	onChecks func(context.Context) error
-	onOpen   func(service string, content []byte)
-	onMerge  func()
+	// onMerge lets one observe the span between them. beforeOpen and
+	// beforeClose run first with the call's context, so a test can stall the
+	// call or inspect its deadline.
+	onChecks    func(context.Context) error
+	beforeOpen  func(context.Context) error
+	beforeClose func(context.Context) error
+	onOpen      func(service string, content []byte)
+	onMerge     func()
 
 	checkBase func(service string, expected []byte) error
 }
 
 func (p *fakePR) OpenManifestPR(
-	_ context.Context, service string, expected, content []byte, title, _ string,
+	ctx context.Context, service string, expected, content []byte, title, _ string,
 ) (int, error) {
+	if p.beforeOpen != nil {
+		if err := p.beforeOpen(ctx); err != nil {
+			return 0, err
+		}
+	}
 	if p.checkBase != nil {
 		if err := p.checkBase(service, expected); err != nil {
 			return 0, err
@@ -249,7 +258,12 @@ func (p *fakePR) UpdateBranch(_ context.Context, n int) error {
 	return nil
 }
 
-func (p *fakePR) ClosePR(_ context.Context, n int, comment string) error {
+func (p *fakePR) ClosePR(ctx context.Context, n int, comment string) error {
+	if p.beforeClose != nil {
+		if err := p.beforeClose(ctx); err != nil {
+			return err
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.closed = append(p.closed, n)
@@ -336,6 +350,79 @@ func (i *fakeInspector) RunningImage(_ context.Context, service string) (string,
 		return "", errors.New("not running")
 	}
 	return d, nil
+}
+
+// faultyStore is the journal with chosen writes failing: failures names how
+// many of a method's next calls return an error before the real journal is
+// reached again, and calls counts every attempt.
+type faultyStore struct {
+	Store
+
+	mu       sync.Mutex
+	failures map[string]int
+	calls    map[string]int
+}
+
+func withFaults(h *harness, failures map[string]int) *faultyStore {
+	s := &faultyStore{Store: h.jrnl, failures: failures, calls: map[string]int{}}
+	h.engine.opts.Journal = s
+	return s
+}
+
+func (s *faultyStore) fault(method string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls[method]++
+	if s.failures[method] == 0 {
+		return nil
+	}
+	s.failures[method]--
+	return fmt.Errorf("%s: disk I/O error", method)
+}
+
+func (s *faultyStore) attempts(method string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls[method]
+}
+
+func (s *faultyStore) Finish(id int64, state, detail string) error {
+	if err := s.fault("Finish"); err != nil {
+		return err
+	}
+	return s.Store.Finish(id, state, detail)
+}
+
+func (s *faultyStore) SetPR(id int64, prNumber int) error {
+	if err := s.fault("SetPR"); err != nil {
+		return err
+	}
+	return s.Store.SetPR(id, prNumber)
+}
+
+func (s *faultyStore) SetMergeSHA(id int64, sha string) error {
+	if err := s.fault("SetMergeSHA"); err != nil {
+		return err
+	}
+	return s.Store.SetMergeSHA(id, sha)
+}
+
+// shutdownApplier applies like the fake it wraps and then behaves as the real
+// one does when the daemon is told to stop mid-apply: the base context is
+// cancelled underneath it and it returns that context's error.
+type shutdownApplier struct {
+	*fakeApplier
+	shutdown context.CancelFunc
+}
+
+func (a shutdownApplier) Apply(
+	ctx context.Context, m *manifest.Manifest, tmpl string, onPhase reconcile.PhaseFunc,
+) error {
+	if err := a.fakeApplier.Apply(ctx, m, tmpl, onPhase); err != nil {
+		return err
+	}
+	a.shutdown()
+	return ctx.Err()
 }
 
 // ---- harness ---------------------------------------------------------------
@@ -701,6 +788,92 @@ func TestDeployCheckWaitHasDeadline(t *testing.T) {
 	}
 }
 
+// stallUntilDone stands in for a GitHub that accepts the connection and then
+// never answers: only the call's own context can end it.
+func stallUntilDone(ctx context.Context) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// Opening a proposal runs while the shared merge queue is held, on a context
+// that otherwise ends only at shutdown. A stalled call must fail the run and
+// give the queue back, not park every service behind it.
+func TestStalledProposalFailsTheRunAndReleasesTheMergeQueue(t *testing.T) {
+	h := newHarness(t, digestA)
+	h.engine.opts.PRCallTimeout = 20 * time.Millisecond
+	h.pr.beforeOpen = stallUntilDone
+
+	id, _, err := h.engine.Deploy(t.Context(), "web", digestB, "admin")
+	if err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	h.waitTerminal(t)
+
+	e := h.entry(t, id)
+	if e.State != journal.StateFailed {
+		t.Fatalf("state = %q (%s), want failed", e.State, e.Detail)
+	}
+	if !strings.Contains(e.Detail, "could not open the manifest pull request") {
+		t.Errorf("detail does not name the stalled call: %q", e.Detail)
+	}
+	if applied := h.applier.calls(); len(applied) != 0 {
+		t.Errorf("host was touched without a proposal: %v", applied)
+	}
+
+	// Wait, not waitTerminal: the stalled run must have left the pending map,
+	// or the same digest clicked again would join it instead of starting.
+	h.engine.Wait()
+	h.pr.beforeOpen = nil
+	next, _, err := h.engine.Deploy(t.Context(), "web", digestB, "admin")
+	if err != nil {
+		t.Fatalf("Deploy after the stall: %v", err)
+	}
+	h.engine.Wait()
+	if e := h.entry(t, next); e.State != journal.StateHealthy {
+		t.Fatalf("the deploy after a stalled one = %q (%s), want healthy", e.State, e.Detail)
+	}
+}
+
+func TestRevertProposalAndAbandonedProposalCloseCarryDeadlines(t *testing.T) {
+	requireDeadline := func(ctx context.Context) error {
+		if _, ok := ctx.Deadline(); !ok {
+			return errors.New("call has no deadline")
+		}
+		return nil
+	}
+
+	t.Run("revert proposal", func(t *testing.T) {
+		h := newHarness(t, digestA)
+		h.pr.beforeOpen = requireDeadline
+		h.applier.failOn[digestB] = errors.New("web did not become healthy")
+
+		id, _, err := h.engine.Deploy(t.Context(), "web", digestB, "admin")
+		if err != nil {
+			t.Fatalf("Deploy: %v", err)
+		}
+		h.waitTerminal(t)
+		e := h.entry(t, id)
+		if e.State != journal.StateRolledBack || !strings.Contains(e.Detail, "main reverted") {
+			t.Fatalf("deploy = %q (%s), want rolled-back with main reverted", e.State, e.Detail)
+		}
+	})
+
+	t.Run("abandoned proposal close", func(t *testing.T) {
+		h := newHarness(t, digestA)
+		h.pr.checksOK = false
+		h.pr.checksDetail = `check "verify" concluded failure`
+		h.pr.beforeClose = requireDeadline
+
+		if _, _, err := h.engine.Deploy(t.Context(), "web", digestB, "admin"); err != nil {
+			t.Fatalf("Deploy: %v", err)
+		}
+		h.waitTerminal(t)
+		if _, _, closed := h.pr.snapshot(); len(closed) != 1 {
+			t.Fatalf("closed = %v, want the abandoned proposal closed under a deadline", closed)
+		}
+	})
+}
+
 // A deploy that waited in the queue must be computed against the manifest as
 // it is when its turn comes, not as it was at click time: the frozen content
 // would silently revert whatever landed in between, and a rollback would
@@ -809,6 +982,48 @@ func TestQueuedDeployFailsWhenTheManifestChangedShape(t *testing.T) {
 	opened, _, _ := h.pr.snapshot()
 	if len(opened) != 1 {
 		t.Fatalf("the refused deploy still opened a proposal: %d PRs", len(opened))
+	}
+}
+
+// A shutdown mid-apply is not a failed probe. Rolling back on the cancelled
+// context would rewrite the old unit file and then fail every restart, so the
+// run must stop where it is and say how the host is brought back to main.
+func TestShutdownDuringApplyFailsTheRunWithoutRollingBack(t *testing.T) {
+	h := newHarness(t, digestA)
+	baseCtx, shutdown := context.WithCancel(t.Context())
+	defer shutdown()
+	h.engine.baseCtx = baseCtx
+	h.engine.opts.Applier = shutdownApplier{fakeApplier: h.applier, shutdown: shutdown}
+
+	id, _, err := h.engine.Deploy(t.Context(), "web", digestB, "admin")
+	if err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	h.waitTerminal(t)
+	h.engine.Wait()
+
+	if applied := h.applier.calls(); len(applied) != 1 || applied[0] != digestB {
+		t.Fatalf("applied = %v, want the one interrupted apply of %s and no restore",
+			applied, digestB)
+	}
+	for _, ev := range h.eventList() {
+		if strings.Contains(ev.Detail, "probe failed; restoring") {
+			t.Errorf("a shutdown was treated as a failed probe: %s %q", ev.State, ev.Detail)
+		}
+	}
+	if opened, _, _ := h.pr.snapshot(); len(opened) != 1 {
+		t.Errorf("opened %d PRs, want the deploy alone and no revert", len(opened))
+	}
+
+	e := h.entry(t, id)
+	if e.State != journal.StateFailed {
+		t.Fatalf("journal state = %q (%s), want failed", e.State, e.Detail)
+	}
+	if !strings.Contains(e.Detail, "interrupted by shutdown") {
+		t.Errorf("detail does not say the deploy was interrupted: %q", e.Detail)
+	}
+	if !strings.Contains(e.Detail, "Converge will reapply what main pins") {
+		t.Errorf("detail does not name the remedy: %q", e.Detail)
 	}
 }
 
@@ -1647,5 +1862,126 @@ func TestRevertKeepsAnInterveningManifestEdit(t *testing.T) {
 	opened, _, _ := h.pr.snapshot()
 	if len(opened) != 0 {
 		t.Fatalf("opened %d PRs, want none", len(opened))
+	}
+}
+
+// Once the proposal has merged, main pins a digest the host does not run.
+// Losing the merge SHA is a gap in the record; abandoning the run over it
+// would leave that disagreement with neither an apply nor a revert.
+func TestUnrecordedMergeStillAppliesTheMergedManifest(t *testing.T) {
+	h := newHarness(t, digestA)
+	withFaults(h, map[string]int{"SetMergeSHA": 1})
+
+	id, _, err := h.engine.Deploy(t.Context(), "web", digestB, "admin")
+	if err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	h.waitTerminal(t)
+
+	if applied := h.applier.calls(); len(applied) != 1 || applied[0] != digestB {
+		t.Fatalf("applied = %v, want the merged %s applied despite the journal error",
+			applied, digestB)
+	}
+	e := h.entry(t, id)
+	if e.State != journal.StateHealthy {
+		t.Fatalf("journal state = %q (%s), want healthy", e.State, e.Detail)
+	}
+	if e.MergeSHA != "" {
+		t.Errorf("merge sha = %q, but the write that records it was made to fail", e.MergeSHA)
+	}
+}
+
+// A proposal the journal never learned about is one nothing would ever close:
+// the run fails, so the pull request it just opened must go with it.
+func TestUnrecordedPullRequestIsClosedBeforeTheRunFails(t *testing.T) {
+	h := newHarness(t, digestA)
+	withFaults(h, map[string]int{"SetPR": 1})
+
+	id, _, err := h.engine.Deploy(t.Context(), "web", digestB, "admin")
+	if err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	h.waitTerminal(t)
+
+	e := h.entry(t, id)
+	if e.State != journal.StateFailed {
+		t.Fatalf("journal state = %q (%s), want failed", e.State, e.Detail)
+	}
+	if !strings.Contains(e.Detail, "could not record the pull request") {
+		t.Errorf("detail lost the reason: %q", e.Detail)
+	}
+	opened, merged, closed := h.pr.snapshot()
+	if len(opened) != 1 || len(closed) != 1 || closed[0] != 1 {
+		t.Fatalf("opened %d, closed %v; want the one opened proposal closed", len(opened), closed)
+	}
+	if len(merged) != 0 {
+		t.Errorf("an unrecorded proposal was merged: %v", merged)
+	}
+	if applied := h.applier.calls(); len(applied) != 0 {
+		t.Errorf("host was touched: %v", applied)
+	}
+}
+
+// An unwritten receipt leaves the row unfinished and the service reading as
+// mid-deploy until the next start, so one failed write must not be the end.
+func TestReceiptWriteIsRetriedAfterATransientFailure(t *testing.T) {
+	h := newHarness(t, digestA)
+	store := withFaults(h, map[string]int{"Finish": 1})
+
+	id, _, err := h.engine.Deploy(t.Context(), "web", digestB, "admin")
+	if err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	h.waitTerminal(t)
+
+	e := h.entry(t, id)
+	if e.State != journal.StateHealthy || e.FinishedAt.IsZero() {
+		t.Fatalf("entry = %q, finished %v; want a written healthy receipt", e.State, e.FinishedAt)
+	}
+	if got := store.attempts("Finish"); got != 2 {
+		t.Errorf("Finish attempts = %d, want the failure and one retry", got)
+	}
+}
+
+func TestReceiptWriteRetriesAreBounded(t *testing.T) {
+	h := newHarness(t, digestA)
+	store := withFaults(h, map[string]int{"Finish": finishAttempts + 5})
+
+	id, _, err := h.engine.Deploy(t.Context(), "web", digestB, "admin")
+	if err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	h.waitTerminal(t)
+
+	if got := store.attempts("Finish"); got != finishAttempts {
+		t.Errorf("Finish attempts = %d, want exactly %d", got, finishAttempts)
+	}
+	if got := h.states(); got[len(got)-1] != StateHealthy {
+		t.Errorf("final event = %v, want the outcome still published", got)
+	}
+	if e := h.entry(t, id); !e.FinishedAt.IsZero() {
+		t.Errorf("entry finished at %v although every receipt write failed", e.FinishedAt)
+	}
+}
+
+// A sealed receipt will not change on a second try, so it is not retried.
+func TestReceiptWriteDoesNotRetryASealedRow(t *testing.T) {
+	h := newHarness(t, digestA)
+	store := withFaults(h, nil)
+	id, err := h.jrnl.Begin(journal.Entry{Service: "web", Action: journal.ActionDeploy, State: StateDetected})
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	if err := h.jrnl.Finish(id, journal.StateFailed, "sealed first"); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+
+	h.engine.finish(runRequest{id: id, service: "web"}, StateHealthy, "late")
+
+	if got := store.attempts("Finish"); got != 1 {
+		t.Errorf("Finish attempts = %d, want 1 for an already-finished row", got)
+	}
+	if e := h.entry(t, id); e.State != journal.StateFailed || e.Detail != "sealed first" {
+		t.Errorf("receipt was rewritten: %+v", e)
 	}
 }

@@ -230,19 +230,32 @@ func failOrphanedDeploys(jrnl *journal.Journal) error {
 		return err
 	}
 	for _, e := range orphans {
-		detail := fmt.Sprintf("the daemon restarted while this deploy was in %q", e.State)
-		if e.PRNumber > 0 {
-			detail += fmt.Sprintf("; PR #%d may still be open — check it and re-run", e.PRNumber)
-		} else {
-			detail += "; re-run"
-		}
-		if err := jrnl.Finish(e.ID, journal.StateFailed, detail); err != nil {
+		if err := jrnl.Finish(e.ID, journal.StateFailed, orphanDetail(e)); err != nil {
 			return fmt.Errorf("fail orphaned deploy %d: %w", e.ID, err)
 		}
 		slog.Warn("closed out a deploy orphaned by an earlier process",
 			"journalId", e.ID, "service", e.Service, "state", e.State, "pr", e.PRNumber)
 	}
 	return nil
+}
+
+// orphanDetail words the receipt of a run the previous process never finished.
+// A row with a merge commit is past the point a re-run can help: main already
+// pins its digest, so the same deploy is refused as already at that digest and
+// only a converge walks the merged manifest onto the host.
+func orphanDetail(e journal.Entry) string {
+	detail := fmt.Sprintf("the daemon restarted while this deploy was in %q", e.State)
+	switch {
+	case e.MergeSHA != "":
+		return detail + fmt.Sprintf(
+			"; its change had already merged as %s, so main already pins %s — "+
+				"Converge will apply it", e.MergeSHA, e.NewDigest)
+	case e.PRNumber > 0:
+		return detail + fmt.Sprintf(
+			"; PR #%d may still be open — check it and re-run", e.PRNumber)
+	default:
+		return detail + "; re-run"
+	}
 }
 
 func (d *daemon) serve(ctx context.Context, cfg *config.Config) error {

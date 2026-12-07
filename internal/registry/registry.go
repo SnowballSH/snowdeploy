@@ -17,6 +17,11 @@ import (
 // DefaultTag is the tag a watcher resolves when none is configured.
 const DefaultTag = "latest"
 
+// defaultResolveTimeout bounds one repository's resolve, so a registry that
+// accepts the connection and then stalls costs the poll that one repository
+// rather than every repository after it.
+const defaultResolveTimeout = 30 * time.Second
+
 // Resolver turns a repository and tag into an immutable digest.
 type Resolver interface {
 	ResolveDigest(ctx context.Context, repository, tag string) (string, error)
@@ -53,9 +58,10 @@ type PollObserver func(repository string, err error)
 // each one resolved to. A failed poll leaves the previous answer standing:
 // a registry outage must never look like "the image disappeared".
 type Watcher struct {
-	resolver Resolver
-	interval time.Duration
-	tag      string
+	resolver       Resolver
+	interval       time.Duration
+	tag            string
+	resolveTimeout time.Duration
 
 	mu       sync.RWMutex
 	latest   map[string]string
@@ -76,11 +82,12 @@ func NewWatcher(r Resolver, interval time.Duration) *Watcher {
 		interval = 5 * time.Minute
 	}
 	return &Watcher{
-		resolver: r,
-		interval: interval,
-		tag:      DefaultTag,
-		latest:   make(map[string]string),
-		polls:    make(map[string]PollStatus),
+		resolver:       r,
+		interval:       interval,
+		tag:            DefaultTag,
+		resolveTimeout: defaultResolveTimeout,
+		latest:         make(map[string]string),
+		polls:          make(map[string]PollStatus),
 	}
 }
 
@@ -138,7 +145,7 @@ func (w *Watcher) poll(ctx context.Context, repositories []string) {
 		if ctx.Err() != nil {
 			return
 		}
-		digest, err := w.resolver.ResolveDigest(ctx, repo, w.tag)
+		digest, err := w.resolve(ctx, repo)
 		w.mu.Lock()
 		if err == nil {
 			w.latest[repo] = digest
@@ -149,6 +156,12 @@ func (w *Watcher) poll(ctx context.Context, repositories []string) {
 		// Latest sees the digest this very poll resolved.
 		w.report(repo, err)
 	}
+}
+
+func (w *Watcher) resolve(ctx context.Context, repository string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, w.resolveTimeout)
+	defer cancel()
+	return w.resolver.ResolveDigest(ctx, repository, w.tag)
 }
 
 func (w *Watcher) report(repository string, err error) {

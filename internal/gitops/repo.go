@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/SnowballSH/snowdeploy/internal/manifest"
 	"github.com/go-git/go-git/v5"
@@ -61,6 +62,11 @@ func classifySyncFailure(err error) error {
 	return ErrRemoteUnreachable
 }
 
+// defaultSyncTimeout bounds one Sync: the token mint, the fetch and the reset.
+// Sync holds the mirror's write lock throughout, so a remote that accepts the
+// connection and then stalls would otherwise block every reader until shutdown.
+const defaultSyncTimeout = 2 * time.Minute
+
 // RepoConfig describes the configuration repository holding the manifests.
 type RepoConfig struct {
 	URL         string
@@ -69,6 +75,9 @@ type RepoConfig struct {
 	ManifestDir string
 	TemplateDir string
 	TokenFn     TokenFunc
+
+	// SyncTimeout bounds one Sync. Zero means defaultSyncTimeout.
+	SyncTimeout time.Duration
 }
 
 // Repo is a local mirror of the merged configuration branch. Nothing here ever
@@ -86,6 +95,9 @@ func NewRepo(cfg RepoConfig) *Repo {
 	if cfg.Branch == "" {
 		cfg.Branch = "main"
 	}
+	if cfg.SyncTimeout <= 0 {
+		cfg.SyncTimeout = defaultSyncTimeout
+	}
 	return &Repo{cfg: cfg}
 }
 
@@ -100,10 +112,15 @@ func (r *Repo) ManifestPath(service string) string {
 // Sync brings the mirror to the remote branch head and returns that commit.
 // The working tree is reset hard, so local drift can never be read as state.
 // Either outcome is recorded, so a reader that finds no services can be told
-// whether the repository says so or the daemon never managed to ask.
+// whether the repository says so or the daemon never managed to ask. Every
+// call is bounded by the configured sync timeout, whatever deadline the
+// caller's context carries.
 func (r *Repo) Sync(ctx context.Context) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(ctx, r.cfg.SyncTimeout)
+	defer cancel()
 
 	head, err := r.fetchAndReset(ctx)
 	if err != nil {
