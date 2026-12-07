@@ -78,6 +78,17 @@ If its row carries a merge commit, main already pins its digest — re-running
 the deploy would be refused as already at that digest — so the receipt points
 at Converge rather than at a re-run.
 
+### When the journal itself cannot be written
+
+The journal is the record, not the control: a write that fails must not decide
+what happens to the host. Every failed write is logged. A receipt is retried a
+few times, since an unwritten one leaves the service reading as mid-deploy
+until the next start. After a merge the run carries on to the apply even if the
+merge commit could not be recorded, because main already pins the new digest.
+Before a merge it is the other way round: a proposal the journal could not
+record is closed and the run fails, so no pull request is left that nothing
+tracks.
+
 ## The safety model, and where it is enforced
 
 The manifest checks (`Manifest.Validate`) constrain what an operator can write.

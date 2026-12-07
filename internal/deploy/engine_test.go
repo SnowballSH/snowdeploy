@@ -352,6 +352,61 @@ func (i *fakeInspector) RunningImage(_ context.Context, service string) (string,
 	return d, nil
 }
 
+// faultyStore is the journal with chosen writes failing: failures names how
+// many of a method's next calls return an error before the real journal is
+// reached again, and calls counts every attempt.
+type faultyStore struct {
+	Store
+
+	mu       sync.Mutex
+	failures map[string]int
+	calls    map[string]int
+}
+
+func withFaults(h *harness, failures map[string]int) *faultyStore {
+	s := &faultyStore{Store: h.jrnl, failures: failures, calls: map[string]int{}}
+	h.engine.opts.Journal = s
+	return s
+}
+
+func (s *faultyStore) fault(method string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls[method]++
+	if s.failures[method] == 0 {
+		return nil
+	}
+	s.failures[method]--
+	return fmt.Errorf("%s: disk I/O error", method)
+}
+
+func (s *faultyStore) attempts(method string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls[method]
+}
+
+func (s *faultyStore) Finish(id int64, state, detail string) error {
+	if err := s.fault("Finish"); err != nil {
+		return err
+	}
+	return s.Store.Finish(id, state, detail)
+}
+
+func (s *faultyStore) SetPR(id int64, prNumber int) error {
+	if err := s.fault("SetPR"); err != nil {
+		return err
+	}
+	return s.Store.SetPR(id, prNumber)
+}
+
+func (s *faultyStore) SetMergeSHA(id int64, sha string) error {
+	if err := s.fault("SetMergeSHA"); err != nil {
+		return err
+	}
+	return s.Store.SetMergeSHA(id, sha)
+}
+
 // shutdownApplier applies like the fake it wraps and then behaves as the real
 // one does when the daemon is told to stop mid-apply: the base context is
 // cancelled underneath it and it returns that context's error.
@@ -1807,5 +1862,126 @@ func TestRevertKeepsAnInterveningManifestEdit(t *testing.T) {
 	opened, _, _ := h.pr.snapshot()
 	if len(opened) != 0 {
 		t.Fatalf("opened %d PRs, want none", len(opened))
+	}
+}
+
+// Once the proposal has merged, main pins a digest the host does not run.
+// Losing the merge SHA is a gap in the record; abandoning the run over it
+// would leave that disagreement with neither an apply nor a revert.
+func TestUnrecordedMergeStillAppliesTheMergedManifest(t *testing.T) {
+	h := newHarness(t, digestA)
+	withFaults(h, map[string]int{"SetMergeSHA": 1})
+
+	id, _, err := h.engine.Deploy(t.Context(), "web", digestB, "admin")
+	if err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	h.waitTerminal(t)
+
+	if applied := h.applier.calls(); len(applied) != 1 || applied[0] != digestB {
+		t.Fatalf("applied = %v, want the merged %s applied despite the journal error",
+			applied, digestB)
+	}
+	e := h.entry(t, id)
+	if e.State != journal.StateHealthy {
+		t.Fatalf("journal state = %q (%s), want healthy", e.State, e.Detail)
+	}
+	if e.MergeSHA != "" {
+		t.Errorf("merge sha = %q, but the write that records it was made to fail", e.MergeSHA)
+	}
+}
+
+// A proposal the journal never learned about is one nothing would ever close:
+// the run fails, so the pull request it just opened must go with it.
+func TestUnrecordedPullRequestIsClosedBeforeTheRunFails(t *testing.T) {
+	h := newHarness(t, digestA)
+	withFaults(h, map[string]int{"SetPR": 1})
+
+	id, _, err := h.engine.Deploy(t.Context(), "web", digestB, "admin")
+	if err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	h.waitTerminal(t)
+
+	e := h.entry(t, id)
+	if e.State != journal.StateFailed {
+		t.Fatalf("journal state = %q (%s), want failed", e.State, e.Detail)
+	}
+	if !strings.Contains(e.Detail, "could not record the pull request") {
+		t.Errorf("detail lost the reason: %q", e.Detail)
+	}
+	opened, merged, closed := h.pr.snapshot()
+	if len(opened) != 1 || len(closed) != 1 || closed[0] != 1 {
+		t.Fatalf("opened %d, closed %v; want the one opened proposal closed", len(opened), closed)
+	}
+	if len(merged) != 0 {
+		t.Errorf("an unrecorded proposal was merged: %v", merged)
+	}
+	if applied := h.applier.calls(); len(applied) != 0 {
+		t.Errorf("host was touched: %v", applied)
+	}
+}
+
+// An unwritten receipt leaves the row unfinished and the service reading as
+// mid-deploy until the next start, so one failed write must not be the end.
+func TestReceiptWriteIsRetriedAfterATransientFailure(t *testing.T) {
+	h := newHarness(t, digestA)
+	store := withFaults(h, map[string]int{"Finish": 1})
+
+	id, _, err := h.engine.Deploy(t.Context(), "web", digestB, "admin")
+	if err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	h.waitTerminal(t)
+
+	e := h.entry(t, id)
+	if e.State != journal.StateHealthy || e.FinishedAt.IsZero() {
+		t.Fatalf("entry = %q, finished %v; want a written healthy receipt", e.State, e.FinishedAt)
+	}
+	if got := store.attempts("Finish"); got != 2 {
+		t.Errorf("Finish attempts = %d, want the failure and one retry", got)
+	}
+}
+
+func TestReceiptWriteRetriesAreBounded(t *testing.T) {
+	h := newHarness(t, digestA)
+	store := withFaults(h, map[string]int{"Finish": finishAttempts + 5})
+
+	id, _, err := h.engine.Deploy(t.Context(), "web", digestB, "admin")
+	if err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	h.waitTerminal(t)
+
+	if got := store.attempts("Finish"); got != finishAttempts {
+		t.Errorf("Finish attempts = %d, want exactly %d", got, finishAttempts)
+	}
+	if got := h.states(); got[len(got)-1] != StateHealthy {
+		t.Errorf("final event = %v, want the outcome still published", got)
+	}
+	if e := h.entry(t, id); !e.FinishedAt.IsZero() {
+		t.Errorf("entry finished at %v although every receipt write failed", e.FinishedAt)
+	}
+}
+
+// A sealed receipt will not change on a second try, so it is not retried.
+func TestReceiptWriteDoesNotRetryASealedRow(t *testing.T) {
+	h := newHarness(t, digestA)
+	store := withFaults(h, nil)
+	id, err := h.jrnl.Begin(journal.Entry{Service: "web", Action: journal.ActionDeploy, State: StateDetected})
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	if err := h.jrnl.Finish(id, journal.StateFailed, "sealed first"); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+
+	h.engine.finish(runRequest{id: id, service: "web"}, StateHealthy, "late")
+
+	if got := store.attempts("Finish"); got != 1 {
+		t.Errorf("Finish attempts = %d, want 1 for an already-finished row", got)
+	}
+	if e := h.entry(t, id); e.State != journal.StateFailed || e.Detail != "sealed first" {
+		t.Errorf("receipt was rewritten: %+v", e)
 	}
 }

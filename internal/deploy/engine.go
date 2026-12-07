@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"strconv"
 	"strings"
@@ -432,7 +433,9 @@ func (e *Engine) run(req runRequest) {
 	}
 	if err := e.opts.Journal.SetPR(req.id, prNumber); err != nil {
 		e.mergeMu.Unlock()
-		e.fail(req, fmt.Sprintf("could not record the pull request: %v", err))
+		detail := fmt.Sprintf("could not record the pull request: %v", err)
+		e.closePR(ctx, prNumber, "snowdeploy abandoned this change: "+detail)
+		e.fail(req, detail)
 		return
 	}
 	req.prNumber = prNumber
@@ -448,9 +451,12 @@ func (e *Engine) run(req runRequest) {
 		e.fail(req, err.Error())
 		return
 	}
+	// The merge has happened whether or not the journal learns its SHA, and
+	// main now pins a digest the host does not run. Failing here would strand
+	// that gap with neither an apply nor a revert, over a bookkeeping field.
 	if err := e.opts.Journal.SetMergeSHA(req.id, mergeSHA); err != nil {
-		e.fail(req, fmt.Sprintf("could not record the merge: %v", err))
-		return
+		slog.Error("the journal did not record the merge commit; applying the merged manifest anyway",
+			"journalId", req.id, "service", req.service, "mergeSha", mergeSHA, "error", err)
 	}
 	if e.opts.RepoWebURL != "" {
 		req.mergeURL = e.opts.RepoWebURL + "/commit/" + mergeSHA
@@ -804,14 +810,49 @@ func (e *Engine) lock(ctx context.Context, service string) (func(), error) {
 
 func (e *Engine) emit(req runRequest, state, detail string) {
 	detail = req.detailPrefix + detail
-	_ = e.opts.Journal.Progress(req.id, state, detail)
+	if err := e.opts.Journal.Progress(req.id, state, detail); err != nil {
+		slog.Warn("the journal did not record a deploy's progress",
+			"journalId", req.id, "service", req.service, "state", state, "error", err)
+	}
 	e.notify(event(req, state, detail))
 }
 
 func (e *Engine) finish(req runRequest, state, detail string) {
 	detail = req.detailPrefix + detail
-	_ = e.opts.Journal.Finish(req.id, state, detail)
+	e.writeReceipt(req, state, detail)
 	e.notify(event(req, state, detail))
+}
+
+// finishAttempts bounds how often a receipt write is tried. An unwritten
+// receipt leaves the row unfinished, and the service reads as mid-deploy
+// until the next start closes the row out — worth a few tries, not a loop
+// that would hold the service's queue behind a journal that is truly gone.
+const finishAttempts = 3
+
+const finishRetryBackoff = 100 * time.Millisecond
+
+// writeReceipt finishes the run's journal row, retrying a transient failure.
+// A row that is already finished or does not exist will not change on a
+// second try, so those two answers end it at once.
+func (e *Engine) writeReceipt(req runRequest, state, detail string) {
+	for attempt := 1; ; attempt++ {
+		err := e.opts.Journal.Finish(req.id, state, detail)
+		if err == nil {
+			return
+		}
+		settled := errors.Is(err, journal.ErrAlreadyFinished) ||
+			errors.Is(err, journal.ErrNotFound)
+		if settled || attempt == finishAttempts {
+			slog.Error("the journal did not record a deploy's receipt",
+				"journalId", req.id, "service", req.service, "state", state,
+				"detail", detail, "attempts", attempt, "error", err)
+			return
+		}
+		slog.Warn("the journal did not record a deploy's receipt; retrying",
+			"journalId", req.id, "service", req.service, "state", state,
+			"attempt", attempt, "error", err)
+		time.Sleep(finishRetryBackoff)
+	}
 }
 
 func event(req runRequest, state, detail string) Event {
