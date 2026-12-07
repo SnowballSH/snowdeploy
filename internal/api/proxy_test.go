@@ -196,3 +196,77 @@ func TestLoadProxySecret(t *testing.T) {
 		t.Fatal("an absent file was accepted")
 	}
 }
+
+// The proxy path rides a cookie the browser attaches on its own, so a page on
+// a sibling origin could otherwise click Converge for the operator. Fetch
+// metadata is what tells that request from the UI's own.
+func TestCrossOriginStateChangesAreRefused(t *testing.T) {
+	for name, extra := range map[string]map[string]string{
+		"same-site fetch":     {"Sec-Fetch-Site": "same-site"},
+		"cross-site fetch":    {"Sec-Fetch-Site": "cross-site"},
+		"foreign origin only": {"Origin": "https://evil.example"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			headers := proxied("admin")
+			for k, v := range extra {
+				headers[k] = v
+			}
+			for _, route := range []struct{ path, body string }{
+				{"/api/v1/services/web/converge", ""},
+				{"/api/v1/services/web/rollback", ""},
+				{"/api/v1/services/web/deploy", deployBody},
+			} {
+				resp := h.do(t, http.MethodPost, route.path, route.body, headers)
+				if resp.StatusCode != http.StatusForbidden {
+					t.Errorf("POST %s = %d, want 403", route.path, resp.StatusCode)
+				}
+				if got := errorField(t, resp); got == "" {
+					t.Errorf("POST %s refused without a JSON error body", route.path)
+				}
+			}
+			h.mustNotReachTheEngine(t)
+		})
+	}
+}
+
+// The UI posts converge and a bare rollback with no body and no content type,
+// and the CLI sends no fetch metadata at all: neither may be refused.
+func TestSameOriginAndHeaderlessStateChangesStillPass(t *testing.T) {
+	h := newHarness(t)
+	sameOriginFetch := proxied("admin")
+	sameOriginFetch["Sec-Fetch-Site"] = "same-origin"
+	matchingOrigin := proxied("admin")
+	matchingOrigin["Origin"] = h.srv.URL
+	scriptedBearer := bearer(h.token)
+
+	for name, headers := range map[string]map[string]string{
+		"same-origin fetch":   sameOriginFetch,
+		"matching origin":     matchingOrigin,
+		"no fetch metadata":   proxied("admin"),
+		"bearer, no metadata": scriptedBearer,
+	} {
+		for _, path := range []string{
+			"/api/v1/services/web/converge",
+			"/api/v1/services/web/rollback",
+		} {
+			resp := h.do(t, http.MethodPost, path, "", headers)
+			if resp.StatusCode != http.StatusAccepted {
+				t.Errorf("%s: POST %s = %d, want 202", name, path, resp.StatusCode)
+			}
+		}
+	}
+	if calls := h.engine.recorded(); len(calls) != 8 {
+		t.Fatalf("engine saw %d calls, want all 8 accepted requests", len(calls))
+	}
+}
+
+func TestCrossOriginReadsAreNotRefused(t *testing.T) {
+	h := newHarness(t)
+	headers := proxied("admin")
+	headers["Sec-Fetch-Site"] = "cross-site"
+	resp := h.do(t, http.MethodGet, "/api/v1/services/web/history", "", headers)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("cross-site GET = %d, want 200: only state changes are guarded", resp.StatusCode)
+	}
+}

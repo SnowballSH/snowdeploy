@@ -130,6 +130,15 @@ reverse_proxy 127.0.0.1:8092 {
 }
 ```
 
+A browser's state-changing request must come from the daemon's own origin. A
+`POST` whose `Sec-Fetch-Site` is anything but `same-origin` or `none` — or,
+from a browser too old to send that header, whose `Origin` does not match the
+request's `Host` — is `403` before authentication is even consulted, so a page
+on a sibling subdomain cannot spend the operator's proxy session. A request
+with neither header, which is what the CLI and any scripted bearer caller
+send, is not a browser's and is unaffected. The proxy must therefore pass
+`Host` through unchanged, which Caddy's `reverse_proxy` does by default.
+
 A hash line may end in `scope=converge`, or any comma-separated set of
 `deploy`, `rollback` and `converge`, in which case the token may take only
 those actions and any other is `403`. The label is everything between the hash

@@ -198,7 +198,24 @@ func (s *Server) Handler() http.Handler {
 	if s.opts.UI != nil {
 		mux.Handle("/", s.opts.UI)
 	}
-	return mux
+	return refuseCrossOrigin(mux)
+}
+
+var errCrossOrigin = errors.New("cross-origin requests may not change state")
+
+// refuseCrossOrigin rejects a state-changing request a browser sent from
+// another origin, same-site ones included. The proxy path authenticates with
+// a cookie the browser attaches by itself, so without this the cookie's scope
+// would be the only thing between a sibling site and a deploy. Requests that
+// carry no fetch metadata and no Origin — the CLI, any bearer caller — are not
+// a browser's and pass untouched.
+func refuseCrossOrigin(next http.Handler) http.Handler {
+	guard := http.NewCrossOriginProtection()
+	guard.SetDenyHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		slog.Warn("refused a cross-origin request", "remote", r.RemoteAddr)
+		writeError(w, http.StatusForbidden, errCrossOrigin)
+	}))
+	return guard.Handler(next)
 }
 
 // MetricsHandler is the separate scrape listener. It carries no deploy API:
