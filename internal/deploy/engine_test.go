@@ -182,17 +182,26 @@ type fakePR struct {
 	updateErr     error
 
 	// onOpen lets a test see the merged content land on the fake repo;
-	// onMerge lets one observe the span between them.
-	onChecks func(context.Context) error
-	onOpen   func(service string, content []byte)
-	onMerge  func()
+	// onMerge lets one observe the span between them. beforeOpen and
+	// beforeClose run first with the call's context, so a test can stall the
+	// call or inspect its deadline.
+	onChecks    func(context.Context) error
+	beforeOpen  func(context.Context) error
+	beforeClose func(context.Context) error
+	onOpen      func(service string, content []byte)
+	onMerge     func()
 
 	checkBase func(service string, expected []byte) error
 }
 
 func (p *fakePR) OpenManifestPR(
-	_ context.Context, service string, expected, content []byte, title, _ string,
+	ctx context.Context, service string, expected, content []byte, title, _ string,
 ) (int, error) {
+	if p.beforeOpen != nil {
+		if err := p.beforeOpen(ctx); err != nil {
+			return 0, err
+		}
+	}
 	if p.checkBase != nil {
 		if err := p.checkBase(service, expected); err != nil {
 			return 0, err
@@ -249,7 +258,12 @@ func (p *fakePR) UpdateBranch(_ context.Context, n int) error {
 	return nil
 }
 
-func (p *fakePR) ClosePR(_ context.Context, n int, comment string) error {
+func (p *fakePR) ClosePR(ctx context.Context, n int, comment string) error {
+	if p.beforeClose != nil {
+		if err := p.beforeClose(ctx); err != nil {
+			return err
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.closed = append(p.closed, n)
@@ -699,6 +713,92 @@ func TestDeployCheckWaitHasDeadline(t *testing.T) {
 	if e := h.entry(t, id); e.State != journal.StateHealthy {
 		t.Fatalf("deploy = %q (%s), want healthy", e.State, e.Detail)
 	}
+}
+
+// stallUntilDone stands in for a GitHub that accepts the connection and then
+// never answers: only the call's own context can end it.
+func stallUntilDone(ctx context.Context) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// Opening a proposal runs while the shared merge queue is held, on a context
+// that otherwise ends only at shutdown. A stalled call must fail the run and
+// give the queue back, not park every service behind it.
+func TestStalledProposalFailsTheRunAndReleasesTheMergeQueue(t *testing.T) {
+	h := newHarness(t, digestA)
+	h.engine.opts.PRCallTimeout = 20 * time.Millisecond
+	h.pr.beforeOpen = stallUntilDone
+
+	id, _, err := h.engine.Deploy(t.Context(), "web", digestB, "admin")
+	if err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	h.waitTerminal(t)
+
+	e := h.entry(t, id)
+	if e.State != journal.StateFailed {
+		t.Fatalf("state = %q (%s), want failed", e.State, e.Detail)
+	}
+	if !strings.Contains(e.Detail, "could not open the manifest pull request") {
+		t.Errorf("detail does not name the stalled call: %q", e.Detail)
+	}
+	if applied := h.applier.calls(); len(applied) != 0 {
+		t.Errorf("host was touched without a proposal: %v", applied)
+	}
+
+	// Wait, not waitTerminal: the stalled run must have left the pending map,
+	// or the same digest clicked again would join it instead of starting.
+	h.engine.Wait()
+	h.pr.beforeOpen = nil
+	next, _, err := h.engine.Deploy(t.Context(), "web", digestB, "admin")
+	if err != nil {
+		t.Fatalf("Deploy after the stall: %v", err)
+	}
+	h.engine.Wait()
+	if e := h.entry(t, next); e.State != journal.StateHealthy {
+		t.Fatalf("the deploy after a stalled one = %q (%s), want healthy", e.State, e.Detail)
+	}
+}
+
+func TestRevertProposalAndAbandonedProposalCloseCarryDeadlines(t *testing.T) {
+	requireDeadline := func(ctx context.Context) error {
+		if _, ok := ctx.Deadline(); !ok {
+			return errors.New("call has no deadline")
+		}
+		return nil
+	}
+
+	t.Run("revert proposal", func(t *testing.T) {
+		h := newHarness(t, digestA)
+		h.pr.beforeOpen = requireDeadline
+		h.applier.failOn[digestB] = errors.New("web did not become healthy")
+
+		id, _, err := h.engine.Deploy(t.Context(), "web", digestB, "admin")
+		if err != nil {
+			t.Fatalf("Deploy: %v", err)
+		}
+		h.waitTerminal(t)
+		e := h.entry(t, id)
+		if e.State != journal.StateRolledBack || !strings.Contains(e.Detail, "main reverted") {
+			t.Fatalf("deploy = %q (%s), want rolled-back with main reverted", e.State, e.Detail)
+		}
+	})
+
+	t.Run("abandoned proposal close", func(t *testing.T) {
+		h := newHarness(t, digestA)
+		h.pr.checksOK = false
+		h.pr.checksDetail = `check "verify" concluded failure`
+		h.pr.beforeClose = requireDeadline
+
+		if _, _, err := h.engine.Deploy(t.Context(), "web", digestB, "admin"); err != nil {
+			t.Fatalf("Deploy: %v", err)
+		}
+		h.waitTerminal(t)
+		if _, _, closed := h.pr.snapshot(); len(closed) != 1 {
+			t.Fatalf("closed = %v, want the abandoned proposal closed under a deadline", closed)
+		}
+	})
 }
 
 // A deploy that waited in the queue must be computed against the manifest as

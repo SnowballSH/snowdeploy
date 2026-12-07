@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const fixtureManifest = `name: web
@@ -297,5 +298,48 @@ func TestSyncStateSeparatesAnUnreachableRemoteFromAnUnreadableCredential(t *test
 	}
 	if errors.Is(reason, ErrCredentialUnreadable) {
 		t.Error("an unreachable remote was reported as a credential problem")
+	}
+}
+
+// A peer that accepts the connection and then says nothing must not hold the
+// mirror's write lock until shutdown: Sync carries its own deadline, so the
+// caller's unbounded context is not the only thing that can end it.
+func TestSyncGivesUpOnAStalledTokenMint(t *testing.T) {
+	r := NewRepo(RepoConfig{
+		URL:         "https://github.com/acme/config.git",
+		Branch:      "main",
+		CacheDir:    filepath.Join(t.TempDir(), "cache"),
+		SyncTimeout: 20 * time.Millisecond,
+		TokenFn: func(ctx context.Context) (string, error) {
+			<-ctx.Done()
+			return "", ctx.Err()
+		},
+	})
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := r.Sync(t.Context())
+		result <- err
+	}()
+
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Sync error = %v, want its own deadline to have ended it", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Sync is still blocked on a stalled token mint after 5s")
+	}
+
+	if synced, reason := r.SyncState(); synced || !errors.Is(reason, ErrRemoteUnreachable) {
+		t.Fatalf("SyncState after a timed-out Sync = (%v, %v), want (false, ErrRemoteUnreachable)",
+			synced, reason)
+	}
+}
+
+func TestSyncTimeoutDefaultsWhenUnset(t *testing.T) {
+	r := NewRepo(RepoConfig{})
+	if r.cfg.SyncTimeout != defaultSyncTimeout {
+		t.Fatalf("SyncTimeout = %v, want the default %v", r.cfg.SyncTimeout, defaultSyncTimeout)
 	}
 }

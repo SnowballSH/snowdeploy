@@ -87,6 +87,10 @@ type Options struct {
 	// attempt, giving GitHub's asynchronous mergeability computation time
 	// to settle.
 	MergeBackoff time.Duration
+	// PRCallTimeout bounds each GitHub call made outside the check wait:
+	// opening a proposal and closing an abandoned one. Zero means
+	// defaultPRCallTimeout.
+	PRCallTimeout time.Duration
 
 	// RepoWebURL is the configuration repository's web address, for example
 	// "https://github.com/acme/config". Events derive their pull-request and
@@ -132,6 +136,9 @@ func New(ctx context.Context, opts Options) *Engine {
 	}
 	if opts.MergeBackoff <= 0 {
 		opts.MergeBackoff = 5 * time.Second
+	}
+	if opts.PRCallTimeout <= 0 {
+		opts.PRCallTimeout = defaultPRCallTimeout
 	}
 	return &Engine{
 		opts:    opts,
@@ -415,7 +422,7 @@ func (e *Engine) run(req runRequest) {
 	req.originalRaw = raw
 	req.oldDigest = current.Image.Digest
 
-	prNumber, err := e.opts.PR.OpenManifestPR(ctx, req.service, req.originalRaw, req.newContent,
+	prNumber, err := e.openPR(ctx, req.service, req.originalRaw, req.newContent,
 		prTitle(req.action, req.service, req.newDigest),
 		prBody(req.action, req.service, req.oldDigest, req.newDigest))
 	if err != nil {
@@ -469,6 +476,12 @@ const mergeAttempts = 3
 
 // Bound the time a proposal can hold the shared queue waiting for CI.
 const mergeTimeout = 30 * time.Minute
+
+// defaultPRCallTimeout bounds opening or closing a proposal. Opening runs
+// while the shared merge queue is held, so a GitHub that accepts the
+// connection and then stalls would otherwise park every service's deploys
+// behind it until shutdown.
+const defaultPRCallTimeout = 2 * time.Minute
 
 // mergeThroughChecks waits for the proposal's checks and merges it, updating
 // the branch and re-running the checks when the base has moved underneath it.
@@ -689,7 +702,7 @@ func (e *Engine) revertMain(ctx context.Context, req *runRequest) error {
 func (e *Engine) revertOnce(ctx context.Context, req *runRequest) error {
 	e.lockMergeQueue()
 	defer e.mergeMu.Unlock()
-	prNumber, err := e.opts.PR.OpenManifestPR(ctx, req.service, req.newContent, req.originalRaw,
+	prNumber, err := e.openPR(ctx, req.service, req.newContent, req.originalRaw,
 		fmt.Sprintf("revert %s to %s", req.service, shortDigest(req.oldDigest)),
 		fmt.Sprintf(
 			"Automatic revert: %s failed its health probe on %s and was rolled back "+
@@ -807,7 +820,18 @@ func (e *Engine) notify(ev Event) {
 	}
 }
 
+// openPR proposes a manifest change under the per-call deadline.
+func (e *Engine) openPR(
+	ctx context.Context, service string, expected, content []byte, title, body string,
+) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, e.opts.PRCallTimeout)
+	defer cancel()
+	return e.opts.PR.OpenManifestPR(ctx, service, expected, content, title, body)
+}
+
 func (e *Engine) closePR(ctx context.Context, prNumber int, comment string) {
+	ctx, cancel := context.WithTimeout(ctx, e.opts.PRCallTimeout)
+	defer cancel()
 	if err := e.opts.PR.ClosePR(ctx, prNumber, comment); err != nil {
 		// Nothing to escalate to: the failure is already the journalled outcome.
 		_ = err

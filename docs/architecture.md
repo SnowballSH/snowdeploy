@@ -92,6 +92,15 @@ journal entry exists, so an HTTP request never blocks for the length of a
 deploy; the work continues under the daemon's lifetime context, not the
 request's.
 
+## Deadlines
+
+A run lives under the daemon's lifetime context, which ends only at shutdown,
+so every call to a peer that could accept a connection and then stall carries
+its own deadline: one mirror sync (token mint, fetch and reset, held under the
+mirror's write lock), opening or closing a proposal, the whole check-and-merge
+wait, and each repository's registry resolve. A stalled peer costs one bounded
+call, not the merge queue or the poll loop.
+
 ## Drift
 
 A periodic reconciler compares each service's running image digest against its

@@ -281,3 +281,43 @@ func TestWatcherPollsWithoutAnObserver(t *testing.T) {
 
 	waitFor(t, func() bool { _, ok := w.Latest("repo"); return ok })
 }
+
+// stallingResolver never answers for one repository until its context ends,
+// the way a registry does that accepts the connection and then goes quiet.
+type stallingResolver struct {
+	stalled string
+	digest  string
+}
+
+func (s stallingResolver) ResolveDigest(ctx context.Context, repository, _ string) (string, error) {
+	if repository == s.stalled {
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	return s.digest, nil
+}
+
+// One stalled registry must cost the poll that repository alone: every
+// repository listed after it is still asked about.
+func TestStalledResolveDoesNotStopLaterRepositories(t *testing.T) {
+	w := NewWatcher(stallingResolver{stalled: "stalled", digest: "sha256:one"}, time.Hour)
+	w.resolveTimeout = 20 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go w.Run(ctx, func() []string { return []string{"stalled", "healthy"} })
+
+	waitFor(t, func() bool {
+		d, ok := w.Latest("healthy")
+		return ok && d == "sha256:one"
+	})
+
+	status, ok := w.LastPoll("stalled")
+	if !ok || !errors.Is(status.Err, context.DeadlineExceeded) {
+		t.Fatalf("LastPoll(stalled) = %+v, %v; want the resolve's own deadline recorded",
+			status, ok)
+	}
+	if _, ok := w.Latest("stalled"); ok {
+		t.Error("a repository that never answered reported a digest")
+	}
+}
