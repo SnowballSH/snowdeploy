@@ -277,13 +277,26 @@ func (j *Journal) LastHealthyDigest(service string) (string, error) {
 // PreviousHealthyDigest is the newest digest that reached healthy and is not
 // notDigest. This — not the newest healthy digest — is what a rollback with no
 // explicit target means: the newest healthy digest is usually the one running.
+//
+// A healthy receipt stops counting once a later healthy rollback moved the
+// service away from its digest: that digest is the one the operator just
+// abandoned, and offering it again would turn a second "roll back" into a
+// roll forward. Deploying the digest healthily again writes a newer receipt
+// no rollback follows, which is what makes it eligible once more.
 func (j *Journal) PreviousHealthyDigest(service, notDigest string) (string, error) {
 	var digest string
 	err := j.db.QueryRow(`
-		SELECT new_digest FROM deploys
-		WHERE service = ? AND state = ? AND new_digest != '' AND new_digest != ?
-		ORDER BY started_at DESC, id DESC LIMIT 1`,
-		service, StateHealthy, notDigest).Scan(&digest)
+		SELECT c.new_digest FROM deploys c
+		WHERE c.service = ? AND c.state = ?
+			AND c.new_digest != '' AND c.new_digest != ?
+			AND NOT EXISTS (
+				SELECT 1 FROM deploys r
+				WHERE r.service = c.service AND r.state = c.state
+					AND r.action = ? AND r.old_digest = c.new_digest
+					AND (r.started_at > c.started_at
+						OR (r.started_at = c.started_at AND r.id > c.id)))
+		ORDER BY c.started_at DESC, c.id DESC LIMIT 1`,
+		service, StateHealthy, notDigest, ActionRollback).Scan(&digest)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return "", fmt.Errorf("%s (other than %s): %w", service, notDigest, ErrNoHealthyDeploy)
