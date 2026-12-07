@@ -53,9 +53,13 @@ Subscribers (the web UI, the CLI, the metrics recorder) see the same stream.
 
 ### What happens when the probe fails
 
-1. The previous manifest bytes — captured before the change was proposed — are
-   re-applied, returning the host to the digest that was running.
-2. A revert pull request restores that manifest on the default branch, so the
+1. The restore target is re-applied, returning the host to the digest that
+   was running. The target is settled when the run reaches the front of the
+   queue: main's manifest as it stands then, pinned to the digest the host
+   actually runs. It is neither the bytes frozen at click time, which would
+   undo whatever merged while the run queued, nor blindly main's pin, which
+   after a rollback whose revert never landed is the digest that failed.
+2. A revert pull request puts that manifest on the default branch, so the
    branch describes what runs. It is retried with bounded backoff.
 3. The receipt records `rolled-back`, with the original failure and the revert
    outcome both in its detail.
@@ -63,6 +67,13 @@ Subscribers (the web UI, the CLI, the metrics recorder) see the same stream.
 If step 1 fails too, the receipt is `failed` and carries both errors. Nothing
 is retried silently and nothing is hidden: there is no alert transport, so the
 journal, the event stream, and the metrics are the whole notification path.
+
+Some runs have nothing to go back to, and finish `failed` without a rollback,
+pointing at Converge, exactly as a failed converge does. That is the case when
+main already pins the target and the running digest cannot be read, and when
+the host already ran the target digest before the run: the unit it ran under
+is recorded nowhere. When the running digest cannot be read and the run is
+about to move main's pin, the pin stands in for it.
 
 ### What happens when the daemon stops mid-deploy
 

@@ -21,6 +21,7 @@ const (
 	digestA = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	digestB = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	digestC = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	digestD = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
 
 	testRepoWebURL = "https://github.com/acme/config"
 )
@@ -286,6 +287,11 @@ type fakeApplier struct {
 	appliedEnv []map[string]string
 	failOn     map[string]error
 	gate       chan struct{}
+
+	// host, when set, is told what each successful apply left running, so
+	// the inspector answers for the host as the applier left it and not for
+	// the host as the test began.
+	host *fakeInspector
 }
 
 func (a *fakeApplier) Apply(
@@ -307,6 +313,9 @@ func (a *fakeApplier) Apply(
 	}
 	if onPhase != nil {
 		onPhase(reconcile.PhaseProbing)
+	}
+	if err == nil && a.host != nil {
+		a.host.set(m.Name, m.Image.Digest)
 	}
 	return err
 }
@@ -350,6 +359,18 @@ func (i *fakeInspector) RunningImage(_ context.Context, service string) (string,
 		return "", errors.New("not running")
 	}
 	return d, nil
+}
+
+func (i *fakeInspector) set(service, digest string) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.running[service] = digest
+}
+
+func (i *fakeInspector) stop(service string) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	delete(i.running, service)
 }
 
 // faultyStore is the journal with chosen writes failing: failures names how
@@ -459,6 +480,7 @@ func newHarness(t *testing.T, startDigest string) *harness {
 		done:    make(chan struct{}),
 	}
 	h.pr.onOpen = func(service string, content []byte) { h.repo.merge(service, content) }
+	h.applier.host = h.insp
 
 	h.engine = New(t.Context(), Options{
 		Repo:           h.repo,
@@ -1482,9 +1504,18 @@ func TestSyncFailureFailsTheRunWithoutLeakingTheError(t *testing.T) {
 
 // landedWhileQueued arranges for a deploy of web to digestB to reach the front
 // of the merge queue after main already pins digestB: a deploy of api holds
-// the merge span while web is clicked, and the landing happens underneath the
-// wait. It returns web's journal id after both runs finished.
+// the merge span while web is clicked, and the landing reaches the mirror only
+// once web's run is under way. It returns web's journal id after both runs
+// finished.
 func landedWhileQueued(t *testing.T, h *harness) int64 {
+	t.Helper()
+	return landedWhileQueuedBehind(t, h, digestB)
+}
+
+// landedWhileQueuedBehind is landedWhileQueued with the digest of the api
+// deploy named, so a test can fail web's apply of digestB without failing the
+// deploy it queued behind.
+func landedWhileQueuedBehind(t *testing.T, h *harness, apiDigest string) int64 {
 	t.Helper()
 	h.repo.seed("api", strings.Replace(manifestYAML(digestA), "name: web", "name: api", 1))
 	h.insp.mu.Lock()
@@ -1502,16 +1533,21 @@ func landedWhileQueued(t *testing.T, h *harness) int64 {
 	}
 	h.pr.mu.Unlock()
 
-	if _, _, err := h.engine.Deploy(t.Context(), "api", digestB, "admin"); err != nil {
+	if _, _, err := h.engine.Deploy(t.Context(), "api", apiDigest, "admin"); err != nil {
 		t.Fatalf("Deploy api: %v", err)
 	}
 	<-firstOpen
 
+	// The landing precedes the click, on main only. The click validates against
+	// the mirror, which nothing syncs while api sits in its gated proposal, so
+	// it is still accepted; the run's own first sync then always reads the
+	// landing. Merging after the click raced that sync, and a run that lost
+	// saw the old pin at the front of the queue and proposed the change.
+	h.repo.merge("web", []byte(manifestYAML(digestB)))
 	id, _, err := h.engine.Deploy(t.Context(), "web", digestB, "admin")
 	if err != nil {
 		t.Fatalf("Deploy web: %v", err)
 	}
-	h.repo.merge("web", []byte(manifestYAML(digestB)))
 	close(gate)
 	h.engine.Wait()
 	return id
@@ -1568,6 +1604,219 @@ func TestQueuedDeployWhoseDigestLandedButIsNotRunningApplies(t *testing.T) {
 	for _, pr := range opened {
 		if pr.Service == "web" {
 			t.Errorf("an already-landed deploy opened an empty proposal: %+v", pr)
+		}
+	}
+}
+
+// prsFor is the proposals opened for one service, in order.
+func (p *fakePR) prsFor(service string) []prCall {
+	opened, _, _ := p.snapshot()
+	var out []prCall
+	for _, pr := range opened {
+		if pr.Service == service {
+			out = append(out, pr)
+		}
+	}
+	return out
+}
+
+// When main already pins the target, the manifest this run froze at click
+// time describes neither main nor the host. A failed probe must go back to
+// what the host was running, on main's bytes as they are now.
+func TestLandedDeployThatFailsItsProbeRestoresWhatWasRunning(t *testing.T) {
+	h := newHarness(t, digestA)
+	h.insp.set("web", digestC)
+	h.applier.failOn[digestB] = errors.New("web did not become healthy")
+
+	id := landedWhileQueuedBehind(t, h, digestD)
+
+	e := h.entry(t, id)
+	if e.State != journal.StateRolledBack {
+		t.Fatalf("state = %q (%s), want rolled-back", e.State, e.Detail)
+	}
+	applied := h.applier.callsFor("web")
+	if len(applied) != 2 || applied[0] != digestB || applied[1] != digestC {
+		t.Fatalf("applied for web = %v, want [%s %s]: the restore must be the "+
+			"running digest, not the click-time pin %s", applied, digestB, digestC, digestA)
+	}
+	if !strings.Contains(e.Detail, "rolled back to "+digestC) {
+		t.Errorf("detail does not name what was restored: %q", e.Detail)
+	}
+
+	prs := h.pr.prsFor("web")
+	if len(prs) != 1 || !strings.Contains(prs[0].Title, "revert") {
+		t.Fatalf("web proposals = %+v, want the one revert", prs)
+	}
+	if !strings.Contains(prs[0].Content, digestC) || strings.Contains(prs[0].Content, digestA) {
+		t.Errorf("the revert does not bring main to the running digest: %q", prs[0].Content)
+	}
+}
+
+// With main already at the target and no reading of what the host runs, there
+// is no manifest that describes the host before this run. Restoring a guess
+// would be worse than saying so.
+func TestLandedDeployThatFailsItsProbeWithNothingRunningFailsWithoutRollback(t *testing.T) {
+	h := newHarness(t, digestA)
+	h.insp.stop("web")
+	h.applier.failOn[digestB] = errors.New("web did not become healthy")
+
+	id := landedWhileQueuedBehind(t, h, digestD)
+
+	e := h.entry(t, id)
+	if e.State != journal.StateFailed {
+		t.Fatalf("state = %q (%s), want failed", e.State, e.Detail)
+	}
+	if applied := h.applier.callsFor("web"); len(applied) != 1 || applied[0] != digestB {
+		t.Fatalf("applied for web = %v, want the one failed apply of %s and no restore",
+			applied, digestB)
+	}
+	if prs := h.pr.prsFor("web"); len(prs) != 0 {
+		t.Errorf("a run with nothing to restore opened proposals: %+v", prs)
+	}
+	for _, want := range []string{"did not become healthy", "nothing was rolled back", "Converge"} {
+		if !strings.Contains(e.Detail, want) {
+			t.Errorf("detail lacks %q: %q", want, e.Detail)
+		}
+	}
+}
+
+// After a rollback whose revert never landed, main pins the digest that failed
+// while the host runs the one restored. The next deploy's rollback target is
+// what runs, not the known-bad pin.
+func TestProbeFailureRestoresTheRunningDigestNotAStalePin(t *testing.T) {
+	h := newHarness(t, digestB)
+	h.insp.set("web", digestA)
+	h.applier.failOn[digestB] = errors.New("the stale pin must never be applied")
+	h.applier.failOn[digestC] = errors.New("web did not become healthy")
+
+	id, _, err := h.engine.Deploy(t.Context(), "web", digestC, "admin")
+	if err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	h.waitTerminal(t)
+	h.engine.Wait()
+
+	e := h.entry(t, id)
+	if e.State != journal.StateRolledBack {
+		t.Fatalf("state = %q (%s), want rolled-back", e.State, e.Detail)
+	}
+	applied := h.applier.calls()
+	if len(applied) != 2 || applied[0] != digestC || applied[1] != digestA {
+		t.Fatalf("applied = %v, want [%s %s]: the restore must be what was running, "+
+			"not main's pin %s", applied, digestC, digestA, digestB)
+	}
+	if e.OldDigest != digestB || e.NewDigest != digestC {
+		t.Errorf("journal digests = %s -> %s, want main's pin %s -> %s",
+			e.OldDigest, e.NewDigest, digestB, digestC)
+	}
+	if !strings.Contains(e.Detail, "rolled back to "+digestA) {
+		t.Errorf("detail does not name what was restored: %q", e.Detail)
+	}
+
+	opened, _, _ := h.pr.snapshot()
+	if len(opened) != 2 {
+		t.Fatalf("opened %d PRs, want the deploy and the revert", len(opened))
+	}
+	if !strings.Contains(opened[0].Content, digestC) {
+		t.Errorf("the deploy proposal lost its digest: %q", opened[0].Content)
+	}
+	if !strings.Contains(opened[1].Content, digestA) || strings.Contains(opened[1].Content, digestB) {
+		t.Errorf("the revert does not bring main to the running digest: %q", opened[1].Content)
+	}
+	h.repo.mu.Lock()
+	merged := h.repo.main["web"]
+	h.repo.mu.Unlock()
+	if merged != manifestYAML(digestA) {
+		t.Errorf("main after the revert = %q, want it pinned to %s", merged, digestA)
+	}
+}
+
+// Deploying the digest the host already runs moves main onto it. If that
+// apply fails, the unit the host ran before is recorded nowhere and main's old
+// pin was not running, so there is nothing honest to restore.
+func TestProbeFailureOnTheDigestAlreadyRunningFailsWithoutRollback(t *testing.T) {
+	h := newHarness(t, digestB)
+	h.insp.set("web", digestA)
+	h.applier.failOn[digestA] = errors.New("web did not become healthy")
+
+	id, _, err := h.engine.Deploy(t.Context(), "web", digestA, "admin")
+	if err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	h.waitTerminal(t)
+	h.engine.Wait()
+
+	e := h.entry(t, id)
+	if e.State != journal.StateFailed {
+		t.Fatalf("state = %q (%s), want failed", e.State, e.Detail)
+	}
+	if applied := h.applier.calls(); len(applied) != 1 || applied[0] != digestA {
+		t.Fatalf("applied = %v, want the one failed apply of %s and no restore of the "+
+			"stale pin %s", applied, digestA, digestB)
+	}
+	if opened, _, _ := h.pr.snapshot(); len(opened) != 1 {
+		t.Errorf("opened %d PRs, want the deploy alone and no revert", len(opened))
+	}
+	if !strings.Contains(e.Detail, "nothing was rolled back") || !strings.Contains(e.Detail, "Converge") {
+		t.Errorf("detail does not say why nothing was restored or what to do: %q", e.Detail)
+	}
+}
+
+// An unreadable host must not cost an ordinary deploy its rollback: main's pin
+// is about to be replaced by this run, and stands in for what was running.
+func TestProbeFailureWithNothingRunningRestoresMainsPin(t *testing.T) {
+	h := newHarness(t, digestA)
+	h.insp.stop("web")
+	h.applier.failOn[digestB] = errors.New("web did not become healthy")
+
+	id, _, err := h.engine.Deploy(t.Context(), "web", digestB, "admin")
+	if err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	h.waitTerminal(t)
+	h.engine.Wait()
+
+	if e := h.entry(t, id); e.State != journal.StateRolledBack {
+		t.Fatalf("state = %q (%s), want rolled-back", e.State, e.Detail)
+	}
+	applied := h.applier.calls()
+	if len(applied) != 2 || applied[0] != digestB || applied[1] != digestA {
+		t.Fatalf("applied = %v, want [%s %s]", applied, digestB, digestA)
+	}
+}
+
+func TestPlanRestore(t *testing.T) {
+	raw := []byte(manifestYAML(digestA))
+	twice := []byte(manifestYAML(digestA) + "# was " + digestA + "\n")
+
+	cases := []struct {
+		label      string
+		raw        []byte
+		pinned     string
+		target     string
+		running    string
+		wantDigest string
+		wantRaw    string
+	}{
+		{"the pin is what runs", raw, digestA, digestB, digestA, digestA, manifestYAML(digestA)},
+		{"something else runs", raw, digestA, digestB, digestC, digestC, manifestYAML(digestC)},
+		{"nothing readable runs", raw, digestA, digestB, "", digestA, manifestYAML(digestA)},
+		{"the target already runs", raw, digestA, digestB, digestB, "", ""},
+		{"main pins the target, another digest runs", raw, digestA, digestA, digestC, digestC, manifestYAML(digestC)},
+		{"main pins the target, nothing readable runs", raw, digestA, digestA, "", "", ""},
+		{"the pin cannot be rewritten", twice, digestA, digestB, digestC, "", ""},
+	}
+	for _, c := range cases {
+		req := runRequest{newDigest: c.target, noRestore: "stale", restoreDigest: "stale"}
+		req.planRestore(c.raw, c.pinned, c.running)
+
+		if req.restoreDigest != c.wantDigest || string(req.restoreRaw) != c.wantRaw {
+			t.Errorf("%s: restore = %s %q, want %s %q",
+				c.label, req.restoreDigest, req.restoreRaw, c.wantDigest, c.wantRaw)
+		}
+		if (req.noRestore == "") != (c.wantDigest != "") {
+			t.Errorf("%s: noRestore = %q with restore digest %q",
+				c.label, req.noRestore, req.restoreDigest)
 		}
 	}
 }
@@ -1850,11 +2099,12 @@ func TestRevertKeepsAnInterveningManifestEdit(t *testing.T) {
 		return nil
 	}
 	req := runRequest{
-		service:     "web",
-		oldDigest:   digestA,
-		newDigest:   digestB,
-		originalRaw: []byte(manifestYAML(digestA)),
-		newContent:  []byte(manifestYAML(digestB)),
+		service:       "web",
+		oldDigest:     digestA,
+		newDigest:     digestB,
+		restoreRaw:    []byte(manifestYAML(digestA)),
+		restoreDigest: digestA,
+		newContent:    []byte(manifestYAML(digestB)),
 	}
 	if err := h.engine.revertOnce(t.Context(), &req); err == nil {
 		t.Fatal("revert ignored the intervening manifest edit")
