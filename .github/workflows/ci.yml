@@ -31,6 +31,18 @@ jobs:
           go-version-file: go.mod
       - run: go build ./...
 
+  vulncheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      # Reports only advisories the code can reach, in dependencies and in the
+      # standard library of the Go that go.mod selects, so a stale go line
+      # fails here as well as a stale module.
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
   web:
     runs-on: ubuntu-latest
     defaults:
