@@ -129,6 +129,7 @@ func daemonConfig(t *testing.T) (*config.Config, string) {
 	tokenHashFile := filepath.Join(dir, "cli-tokens.sha256")
 	writeFile(t, tokenHashFile, hex.EncodeToString(sum[:])+" ci\n")
 
+	addrs := freeLoopbackAddrs(t, 2)
 	configFile := filepath.Join(dir, "config.yaml")
 	writeFile(t, configFile, fmt.Sprintf(`listen: %s
 metrics_listen: %s
@@ -143,7 +144,7 @@ github_owner: example
 github_repo: config
 cli_token_hash_file: %s
 `,
-		freeLoopbackAddr(t), freeLoopbackAddr(t),
+		addrs[0], addrs[1],
 		filepath.Join(dir, "repo"), filepath.Join(dir, "units"),
 		filepath.Join(dir, "journal.db"), filepath.Join(dir, "absent.pem"),
 		tokenHashFile))
@@ -162,17 +163,20 @@ func writeFile(t *testing.T, path, content string) {
 	}
 }
 
-func freeLoopbackAddr(t *testing.T) string {
+// freeLoopbackAddrs picks n distinct loopback ports. Every listener stays open
+// until all n are chosen, so the kernel cannot hand the same port out twice.
+func freeLoopbackAddrs(t *testing.T, n int) []string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve a loopback port: %v", err)
+	addrs := make([]string, 0, n)
+	for range n {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("reserve a loopback port: %v", err)
+		}
+		defer func() { _ = ln.Close() }()
+		addrs = append(addrs, ln.Addr().String())
 	}
-	addr := ln.Addr().String()
-	if err := ln.Close(); err != nil {
-		t.Fatalf("release %s: %v", addr, err)
-	}
-	return addr
+	return addrs
 }
 
 func waitUntilServing(t *testing.T, base string) {
