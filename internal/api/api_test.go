@@ -1266,6 +1266,51 @@ func TestEventsStreamSkipsFinishedRunsInTheSnapshot(t *testing.T) {
 	t.Fatalf("no live frame arrived: %v", scanner.Err())
 }
 
+// http.Server.Shutdown waits for every active request, and a stream never
+// finishes by itself. CloseStreams must end the streams already open, and a
+// stream that subscribes after it must end at once rather than hold the stop.
+func TestCloseStreamsEndsOpenAndLaterStreams(t *testing.T) {
+	h := newHarness(t)
+
+	open := openEventStream(t, h)
+	waitForSubscribers(t, h, 1)
+	h.api.CloseStreams()
+	expectStreamEnds(t, open, "a stream open at CloseStreams")
+
+	expectStreamEnds(t, openEventStream(t, h), "a stream opened after CloseStreams")
+}
+
+func waitForSubscribers(t *testing.T, h *harness, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		h.api.broker.mu.Lock()
+		got := len(h.api.broker.subs)
+		h.api.broker.mu.Unlock()
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d stream subscribers, want %d", got, want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// expectStreamEnds reads a stream to its end. openEventStream bounds the
+// request, so a stream that never ends surfaces as a deadline error.
+func expectStreamEnds(t *testing.T, scanner *bufio.Scanner, what string) {
+	t.Helper()
+	for scanner.Scan() {
+		if line := scanner.Text(); strings.HasPrefix(line, "data: ") {
+			t.Errorf("%s carried an unexpected frame: %s", what, line)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Errorf("%s did not end: %v", what, err)
+	}
+}
+
 // A subscriber that falls behind loses events by design; the losses must add
 // up somewhere an alert can read, and the log must say it once, not once per
 // dropped event.

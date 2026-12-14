@@ -160,6 +160,13 @@ func (s *Server) Publish(ev deploy.Event) {
 	s.broker.publish(ev)
 }
 
+// CloseStreams ends every open event stream, and any opened after it.
+// http.Server.Shutdown waits for active requests to finish, and a stream never
+// finishes by itself, so register this with the API listener's
+// RegisterOnShutdown: without it, a stop with the deploy page open waits out
+// the whole shutdown grace.
+func (s *Server) CloseStreams() { s.broker.close() }
+
 // SetDrift republishes the drift gauges.
 func (s *Server) SetDrift(drift map[string]string) {
 	known, err := s.opts.Repo.Services()

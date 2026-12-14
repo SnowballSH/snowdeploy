@@ -34,6 +34,10 @@ type broker struct {
 	next int64
 	subs map[int64]*subscriber
 
+	// closed makes a subscription that arrives after close end at once, so a
+	// stream that connects while the server is stopping cannot hold the stop.
+	closed bool
+
 	// onDrop counts every event a subscriber lost. Without it a dropped
 	// event vanished without trace anywhere: the UI simply showed a stale
 	// state and nothing recorded that the stream had lied.
@@ -48,10 +52,14 @@ func (b *broker) subscribe() (<-chan deploy.Event, func()) {
 	sub := &subscriber{ch: make(chan deploy.Event, subscriberBuffer)}
 
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		close(sub.ch)
+		return sub.ch, func() {}
+	}
 	b.next++
 	id := b.next
 	b.subs[id] = sub
-	b.mu.Unlock()
 
 	return sub.ch, func() {
 		b.mu.Lock()
@@ -60,6 +68,18 @@ func (b *broker) subscribe() (<-chan deploy.Event, func()) {
 			delete(b.subs, id)
 			close(sub.ch)
 		}
+	}
+}
+
+// close ends every subscription, and every one taken after it, by closing its
+// channel: the stream handler returns when its channel closes.
+func (b *broker) close() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.closed = true
+	for id, sub := range b.subs {
+		delete(b.subs, id)
+		close(sub.ch)
 	}
 }
 
