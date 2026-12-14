@@ -84,6 +84,16 @@ file, and then fail every restart, leaving the unit, the container and main
 naming three different things. The run instead finishes `failed`, says it was
 interrupted, and leaves the host for a converge to bring to what main pins.
 
+The listeners get 15 s to drain. `http.Server.Shutdown` waits for every active
+request, and an event stream never finishes by itself: the page keeps one open
+for as long as it is up. So the API listener's shutdown hook ends every stream,
+cleanly, as the drain begins. A run the stop interrupts still writes its
+receipt, but its last frame usually finds the streams already closed: the page
+shows the receipt on its next 30 s refresh, and a CLI following the run
+reports that the stream ended before a terminal state. A listener that still
+has not drained when the grace runs out makes the daemon exit 1, naming that
+listener.
+
 A run the process never got to finish at all is closed out at the next start.
 If its row carries a merge commit, main already pins its digest — re-running
 the deploy would be refused as already at that digest — so the receipt points

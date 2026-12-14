@@ -264,6 +264,7 @@ func (d *daemon) serve(ctx context.Context, cfg *config.Config) error {
 		Handler:           d.server.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	apiServer.RegisterOnShutdown(d.server.CloseStreams)
 	metricsServer := &http.Server{
 		Addr:              cfg.MetricsListen,
 		Handler:           d.server.MetricsHandler(),
@@ -286,8 +287,8 @@ func (d *daemon) serve(ctx context.Context, cfg *config.Config) error {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 		defer cancel()
 		return errors.Join(
-			apiServer.Shutdown(shutdownCtx),
-			metricsServer.Shutdown(shutdownCtx),
+			drain(shutdownCtx, apiServer, "api"),
+			drain(shutdownCtx, metricsServer, "metrics"),
 		)
 	})
 
@@ -301,6 +302,13 @@ func (d *daemon) serve(ctx context.Context, cfg *config.Config) error {
 func listen(s *http.Server, name string) error {
 	if err := s.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("%s listener: %w", name, err)
+	}
+	return nil
+}
+
+func drain(ctx context.Context, s *http.Server, name string) error {
+	if err := s.Shutdown(ctx); err != nil {
+		return fmt.Errorf("%s listener did not drain: %w", name, err)
 	}
 	return nil
 }
