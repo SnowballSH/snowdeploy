@@ -1,6 +1,6 @@
 module github.com/SnowballSH/snowdeploy
 
-go 1.26.0
+go 1.26.12
 
 require (
 	github.com/bradleyfalzon/ghinstallation/v2 v2.19.0

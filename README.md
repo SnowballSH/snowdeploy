@@ -217,6 +217,7 @@ service's page, behind a confirmation that says so.
 ```bash
 go test -race ./...
 golangci-lint run
+go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 cd web && npm ci && npm test && npm run build
 ```
 
