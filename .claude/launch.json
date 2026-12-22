@@ -3,8 +3,8 @@
   "configurations": [
     {
       "name": "snowdeploy-web",
-      "runtimeExecutable": "npm",
-      "runtimeArgs": ["run", "dev", "--prefix", "web"],
+      "runtimeExecutable": "bun",
+      "runtimeArgs": ["run", "--cwd", "web", "dev"],
       "port": 5173
     }
   ]
