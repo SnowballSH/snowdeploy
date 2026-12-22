@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "bun": "1.5.0"
   },
   "scripts": {
     "dev": "vite",
@@ -26,7 +26,8 @@
     "vite": "^7.3.7",
     "vitest": "^5.1.2"
   },
-  "allowScripts": {
-    "esbuild@0.28.2": true
-  }
+  "trustedDependencies": [
+    "esbuild"
+  ],
+  "packageManager": "bun@1.5.0"
 }

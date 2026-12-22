@@ -218,11 +218,12 @@ service's page, behind a confirmation that says so.
 go test -race ./...
 golangci-lint run
 go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
-cd web && npm ci && npm test && npm run build
+cd web && bun install && bun run test && bun run build
 ```
 
-`web/dist` is committed, so `go build` alone produces a working daemon. CI
-fails if a web source change was not rebuilt.
+The web UI is built with the Bun version pinned by `packageManager` in
+`web/package.json`. `web/dist` is committed, so `go build` alone produces a
+working daemon. CI fails if a web source change was not rebuilt.
 
 ## License
 

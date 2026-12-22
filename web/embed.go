@@ -1,5 +1,5 @@
 // Package web carries the built single-page app. The assets are committed so
-// `go build` alone produces a self-contained daemon: no Node toolchain is
+// `go build` alone produces a self-contained daemon: no JavaScript toolchain is
 // needed to build or install the binary.
 package web
 
